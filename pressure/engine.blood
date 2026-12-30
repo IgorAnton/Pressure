@@ -32,6 +32,8 @@ pub struct Options {
     pub redirect_trailing_slash: bool = true,
     /// A `Server` header added to every response, or `""` for none.
     pub server_header: str = "",
+    /// Write `METHOD path status duration` to stderr for every request [[App.respond_io]] answers.
+    pub access_log: bool = false,
 }
 
 /// The route table under construction. `S` is the application state every
@@ -43,6 +45,7 @@ pub struct Engine<S> {
     priv global: Vec<fn(mut Ctx<S>, S)>,
     priv no_route: Vec<fn(mut Ctx<S>, S)>,
     priv no_method: Vec<fn(mut Ctx<S>, S)>,
+    priv statics: StaticTable = StaticTable {},
 }
 
 /// A failure to build an [[App]] from an [[Engine]].
@@ -202,6 +205,7 @@ pub struct App<S> {
     priv defs: Vec<(http.Method, str)>,
     priv not_found: Chain<S>,
     priv not_allowed: Chain<S>,
+    priv statics: StaticTable,
 }
 
 priv const ANY_METHODS: [http.Method; 7] = [.Get, .Post, .Put, .Patch, .Delete, .Options, .Trace]
@@ -247,7 +251,7 @@ priv fn not_allowed_fn<S>() -> fn(mut Ctx<S>, S) {
 /// Compiles the engine into an [[App]]. Fails when routes conflict, a pattern is malformed, or a
 /// chain is longer than [[MAX_CHAIN]].
 pub fn Engine.build<S>(move e: Engine<S>) -> App<S> fails { BuildError } {
-    let Engine { state, options, root, global, no_route, no_method } = move e
+    let Engine { state, options, root, global, no_route, no_method, statics } = move e
     let defs: Vec<RouteDef<S>> = []
     flatten<S>(move root, mut defs)
     let nf: fn(mut Ctx<S>, S) = not_found_fn<S>()
@@ -294,7 +298,7 @@ pub fn Engine.build<S>(move e: Engine<S>) -> App<S> fails { BuildError } {
     } else {
         make_chain<S>(global, no_method, "", na)?
     }
-    App<S> { state, options, router, chains, ids, defs: table, not_found, not_allowed }
+    App<S> { state, options, router, chains, ids, defs: table, not_found, not_allowed, statics }
 }
 
 /// Every registered route as `(method, path)`, in registration order.

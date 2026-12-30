@@ -1,9 +1,10 @@
-.blood/
-*.exe
 *.dll
-*.pdb
-*.lib
+*.exe
 *.exp
+*.lib
+*.log
 *.o
 *.obj
-*.log
+*.pdb
+.blood/
+examples/site/notes.txt

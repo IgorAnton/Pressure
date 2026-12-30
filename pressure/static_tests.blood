@@ -1,0 +1,40 @@
+namespace pressure.static_tests
+
+@derive(Copy)
+pub struct State {}
+
+priv fn api(mut c: pressure.Ctx<State>, _s: State) {
+    c.text(200, "route wins")
+}
+
+test "a preloaded directory is served with type, etag and 304" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/site/css")?
+        std.sys.write_text("/site/index.html", "<h1>home</h1>")?
+        std.sys.write_text("/site/css/app.css", "body{}")?
+        std.sys.write_text("/site/.secret", "no")?
+        std.sys.write_text("/site/api", "shadowed")?
+        let e = pressure.Engine.new(State {})
+        e.get("/static/api", api)
+        e.static_dir("/static", "/site")?
+        let s = pressure.Shard.new(e.build()?)
+
+        let css = s.call(.Get, "/static/css/app.css")
+        assert css.status == 200
+        assert css.body == "body{}"
+        assert css.header("Content-Type") == .Some("text/css; charset=utf-8") || (css.header("Content-Type") ?? "").starts_with("text/css")
+        let etag: str = css.header("ETag") ?? ""
+        assert etag.len() == 18
+
+        let again = s.call(.Get, "/static/css/app.css", "If-None-Match: $etag\r\n")
+        assert again.status == 304
+        assert again.body == ""
+
+        assert s.call(.Get, "/static/").body == "<h1>home</h1>"
+        assert s.call(.Get, "/static").body == "<h1>home</h1>"
+        assert s.call(.Get, "/static/.secret").status == 404
+        assert s.call(.Get, "/static/api").body == "route wins"
+        let head = s.call(.Head, "/static/css/app.css")
+        assert head.header("Content-Length") == .Some("6") && head.body == ""
+    }
+}

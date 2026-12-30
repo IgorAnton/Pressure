@@ -28,15 +28,29 @@ pub fn App.register<S>(app: App<S>, mut b: http.RouterBuilder) fails { http.Rout
 }
 
 /// Answers `req`, which `http` has routed against the ids from [[App.register]]. `req.rx` is
-/// handed back afterwards, so the server can reuse it.
+/// handed back afterwards, so the server can reuse it. Requests that ask for effects get `500`;
+/// use [[App.respond_io]] for those.
 pub fn App.respond<S>(app: App<S>, mut req: http.Request) -> http.Response {
+    if app.static_response(req) is .Some(r) { return r }
+    let c: Ctx<S> = app.open_ctx(mut req)
+    c.next(app.state)
+    let out: Outcome = c.finish()
+    let Outcome { req: done, status, bufs: used, needs_io, .. } = move out
+    req = move done
+    if needs_io { return http.Response.text(500, "500 this route needs App.respond_io") }
+    app.response_from(status, move used)
+}
+
+/// Builds the context for `req` (routed by `http`), taking ownership of the request and leaving
+/// an empty placeholder in `req` until the outcome hands it back.
+pub fn App.open_ctx<S>(app: App<S>, mut req: http.Request) -> Ctx<S> {
     let placeholder: http.Request = http.Request.from_wire(req.wire(), std.bytes.Bytes.new())
     let owned: http.Request = std.mem.replace(mut req, move placeholder)
     let status_in: u16 = owned.match_status
     let route: u32 = owned.route_id
     let allow: str = owned.allow.clone()
     let bufs: Buffers = Buffers.new()
-    let c: Ctx<S> = if status_in == 200u16 && route.to_u64() < app.ids.len() {
+    if status_in == 200u16 && route.to_u64() < app.ids.len() {
         let ch: view Chain<S> = app.chains[app.ids[route.to_u64()].to_u64()]
         Ctx.open<S>(move owned, ch.fns, ch.len, ch.full_path, move bufs)
     } else if status_in == 405u16 && app.options.handle_method_not_allowed {
@@ -48,10 +62,10 @@ pub fn App.respond<S>(app: App<S>, mut req: http.Request) -> http.Response {
         let ch: view Chain<S> = app.not_found
         Ctx.open<S>(move owned, ch.fns, ch.len, "", move bufs)
     }
-    c.next(app.state)
-    let out: Outcome = c.finish()
-    let Outcome { req: done, status, bufs: used } = move out
-    req = move done
+}
+
+/// Turns a finished request's buffers into an `http.Response`.
+pub fn App.response_from<S>(app: App<S>, status: u16, move used: Buffers) -> http.Response {
     let Buffers { body, headers, content_type, .. } = move used
     let resp: http.Response = http.Response.bytes(status, std.bytes.Bytes.into_vec(move body))
     resp.content_type = content_type

@@ -117,13 +117,61 @@ provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
 `pressure.Config` also carries the `http` connection limits: max body and head size, header
 count, idle, read and write timeouts, and requests per keep-alive connection.
 
-## Handlers that need effects
+## Static files
 
-Blood function pointers cannot declare `needs`, so handlers stay pure: they compute on the
-request and the state. For routes that must touch files, a database or a log, run the app
-inside an `http.App` layer. The layer can declare `needs`, so it answers those routes itself and
-hands the rest to Pressure with `app.register(mut b)` and `app.respond(mut req)` (see
-`pressure/adapter.blood`).
+```blood
+e.static_dir("/assets", "./public")?   // needs { std.sys.Fs } once, at startup
+```
+
+Every file under the directory is read into memory when the app is built (up to
+`pressure.MAX_STATIC_BYTES`, 64 MiB), so serving one does no I/O and works on every runtime,
+including `run_worker`. Files get their content type, an `ETag` (`If-None-Match` answers
+`304`), `Cache-Control` (set it with `e.static_cache(..)`) and `X-Content-Type-Options`.
+`index.html` also answers its directory. Dotfiles are skipped, and routes win over files.
+
+## Effects
+
+Blood function pointers cannot declare `needs`, so handlers stay pure. Instead of doing I/O,
+a handler asks for it, and the server carries it out:
+
+| In a handler | What happens |
+|---|---|
+| `c.log("line")` | the line is written to stderr after the response is ready |
+| `c.send_file(root, path)` | the file is streamed from disk, with ranges, `ETag` and `Last-Modified`; paths that leave `root` are refused |
+| `c.perform("op", input, then)` | your `pressure.Effects` layer runs `op`, then `then(c, state, result)` writes the response (and may perform again, up to 8 times) |
+
+```blood
+fn user(mut c: pressure.Ctx<State>, _s: State) {
+    c.perform("db.user", c.param("id"), got_user)
+}
+
+fn got_user(mut c: pressure.Ctx<State>, _s: State, r: Result<str, str>) {
+    match r {
+        .Ok(json) => c.json_raw(200, json),
+        .Err(msg) => c.text(404, msg),
+    }
+}
+
+// Your effects: a layer can declare whatever it needs (files, a database, the network).
+layer App.Db: pressure.Effects needs { std.sys.Fs } {
+    fn perform(op: str, input: str) -> str fails { pressure.EffectError } { ... }
+}
+
+// The server: an http.App layer routes with Pressure and carries out the effects.
+layer App.Http: http.App needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, pressure.Effects } fails { pressure.BuildError } {
+    let a: pressure.App<State> = app()?
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { a.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { a.respond_io(mut req) }
+}
+
+// main: provide { std.sys.Host, App.Db, App.Http } { pressure.serve_io(pressure.Config { port: 8080 })? }
+```
+
+Set `e.options.access_log = true` for a `METHOD path status duration` line per request.
+Effects are swappable: tests provide a fake `Effects` layer and `std.sys.MemFs`, with no real
+database or disk (see `pressure/effects_tests.blood`). The pure runtimes (`run`, `run_worker`)
+answer `500` for a route that asks for `send_file` or `perform`. `examples/site` is a complete
+notes app built this way.
 
 ## Layout
 
@@ -131,6 +179,7 @@ hands the rest to Pressure with `app.register(mut b)` and `app.respond(mut req)`
 pressure/          the library: engine, context, router glue, server, adapter, middleware, tests
 examples/hello     a small JSON + HTML app        blood build hello.main -o hello.exe
 examples/multicore one worker per CPU             blood build multicore.main -o multicore.exe
+examples/site      static files + effects (notes)   blood build site.main -o site.exe, run in examples/site
 examples/bench     benchmarks + zero-allocation tests   blood bench examples/bench
 examples/loadgen   a keep-alive load generator    loadgen <port> <path> <conns> <reqs-per-conn>
 ```
@@ -139,9 +188,10 @@ examples/loadgen   a keep-alive load generator    loadgen <port> <path> <conns> 
 
 ## Not yet
 
-- An access logger. Handlers can't do I/O, so logging belongs in an `http.App` layer for now.
 - Panic recovery. A Blood trap ends the process by design, so use recoverable failures in
   handlers instead of `v[i]` on untrusted input.
 - WebSockets, SSE and streaming bodies. `http` has all three, but Pressure doesn't expose them
   yet.
 - Multi-core serving on Windows, which has no `SO_REUSEPORT` load balancing.
+- Effects on the multi-core runtime: `serve_io` runs one reactor. Static files and pure routes
+  scale across cores with `run_worker`.

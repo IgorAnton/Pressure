@@ -102,6 +102,14 @@ pub fn Shard.serve<S>(mut h: Shard<S>, req: http.WireRequest, rx: [u8], date: [u
             http.MatchResult.NotFound => Routed.Missing,
         }
     }
+    if routed is .Missing && head.method is .Get | .Head && !h.app.statics.files.is_empty() {
+        let found: Option<u32> = h.app.statics.find(http.path_bytes(rx, head))
+        if found is .Some(idx) {
+            let inm: Option<str> = http.request_header(req, rx, "If-None-Match")
+            write_static(h.app.statics, idx, inm, date, close, head.method is .Head, h.app.options.server_header, mut tx)
+            return
+        }
+    }
     if routed is .Missing && h.app.options.redirect_trailing_slash {
         if redirect_slash(h.app.router, req, rx, date, close, h.app.options.server_header, mut h.scratch, mut tx) { return }
     }
@@ -164,7 +172,15 @@ pub fn Shard.serve<S>(mut h: Shard<S>, req: http.WireRequest, rx: [u8], date: [u
     }
     c.next(h.app.state)
     let out: Outcome = c.finish()
-    let Outcome { req: done, status, bufs: used } = move out
+    let Outcome { req: done, status, bufs: used, needs_io, .. } = move out
+    if needs_io {
+        used.body.clear()
+        used.body.push_str("500 this route needs App.respond_io")
+        std.text.clear(mut used.content_type)
+        used.content_type.push("text/plain; charset=utf-8")
+        std.text.clear(mut used.headers)
+    }
+    let status: u16 = if needs_io { 500u16 } else { status }
     write_out(mut tx, status, used, date, close, head.method is .Head, h.app.options.server_header)
 
     // Return the buffers to the pool, dropping any that grew too large.

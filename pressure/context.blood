@@ -27,6 +27,13 @@ pub struct Ctx<S> {
     priv keys: Vec<(str, str)> = [],
     priv full_path: str = "",
     priv errors: Vec<str> = [],
+    priv logs: Vec<str> = [],
+    priv has_pending: bool = false,
+    priv pending_op: str = "",
+    priv pending_input: str = "",
+    priv pending_then: fn(mut Ctx<S>, S, Result<str, str>),
+    priv file: Option<FileSend> = .None,
+    priv needs_io: bool = false,
 }
 
 /// Buffers a `Ctx` borrows for one request and hands back afterwards, so the next request can
@@ -40,6 +47,7 @@ pub struct Buffers {
     pub full_path: str = "",
     pub keys: Vec<(str, str)> = [],
     pub errors: Vec<str> = [],
+    pub logs: Vec<str> = [],
 }
 
 /// An empty set of buffers.
@@ -55,6 +63,7 @@ pub fn Buffers.clear(mut b: Buffers) {
     std.text.clear(mut b.full_path)
     b.keys.clear()
     b.errors.clear()
+    b.logs.clear()
 }
 
 /// What a finished request produced: the request (to recycle its receive buffer), the response
@@ -63,31 +72,37 @@ pub struct Outcome {
     pub req: http.Request,
     pub status: u16,
     pub bufs: Buffers,
+    /// A file [[Ctx.send_file]] asked for, sent by [[App.respond_io]].
+    pub file: Option<FileSend>,
+    /// Whether the handlers asked for effects only [[App.respond_io]] can carry out.
+    pub needs_io: bool,
 }
 
 /// Builds the context for `req` that will run `chain[0..len]`. Takes the pooled buffers in
 /// `bufs` (cleared); [[Ctx.finish]] gives them back.
 pub fn Ctx.open<S>(move req: http.Request, chain: [fn(mut Ctx<S>, S); 16], len: u8, full_path: str, move bufs: Buffers) -> Ctx<S> {
-    let Buffers { body, headers, content_type, full_path: fp, keys, errors } = move bufs
+    let Buffers { body, headers, content_type, full_path: fp, keys, errors, logs } = move bufs
     fp.push(full_path)
     Ctx<S> {
         req,
         chain,
         chain_len: len,
+        pending_then: { c2, s2, _r => noop_then<S>(mut c2, s2) },
         body,
         headers,
         content_type,
         keys,
         full_path: fp,
         errors,
+        logs,
     }
 }
 
 /// Ends the request, returning the request, the response status and the buffers holding the
 /// response.
 pub fn Ctx.finish<S>(move c: Ctx<S>) -> Outcome {
-    let Ctx { req, status, content_type, headers, body, keys, full_path, errors, .. } = move c
-    Outcome { req, status, bufs: Buffers { body, headers, content_type, full_path, keys, errors } }
+    let Ctx { req, status, content_type, headers, body, keys, full_path, errors, logs, file, needs_io, .. } = move c
+    Outcome { req, status, bufs: Buffers { body, headers, content_type, full_path, keys, errors, logs }, file, needs_io }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -492,3 +507,5 @@ priv fn reserved_header(name: str) -> bool {
 pub fn status_text(status: u16) -> str {
     http.reason(status)
 }
+
+priv fn noop_then<S>(mut _c: Ctx<S>, _s: S) {}

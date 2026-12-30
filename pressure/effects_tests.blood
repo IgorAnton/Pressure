@@ -1,0 +1,116 @@
+namespace pressure.effects_tests
+
+@derive(Copy)
+pub struct State {}
+
+priv fn user(mut c: pressure.Ctx<State>, _s: State) {
+    c.log("looking up ${c.param("id")}")
+    c.perform("db.user", c.param("id"), got_user)
+}
+
+priv fn got_user(mut c: pressure.Ctx<State>, _s: State, r: Result<str, str>) {
+    match r {
+        .Ok(name) => c.perform("db.greeting", name, got_greeting),
+        .Err(msg) => c.text(404, msg),
+    }
+}
+
+priv fn got_greeting(mut c: pressure.Ctx<State>, _s: State, r: Result<str, str>) {
+    match r {
+        .Ok(text) => c.text(200, text),
+        .Err(msg) => c.text(500, msg),
+    }
+}
+
+priv fn missing(mut c: pressure.Ctx<State>, _s: State) {
+    c.perform("nope", "", got_greeting)
+}
+
+priv fn never(mut c: pressure.Ctx<State>, _s: State) {
+    c.text(200, "should not run")
+}
+
+priv fn loop_forever(mut c: pressure.Ctx<State>, _s: State) {
+    c.perform("db.user", "1", again)
+}
+
+priv fn again(mut c: pressure.Ctx<State>, _s: State, _r: Result<str, str>) {
+    c.perform("db.user", "1", again)
+}
+
+priv fn file(mut c: pressure.Ctx<State>, _s: State) {
+    let _ = c.header_set("X-Served-By", "send_file")
+    c.send_file("/www", c.param("path"))
+}
+
+priv fn site() -> pressure.App<State> fails { pressure.BuildError } {
+    let e = pressure.Engine.new(State {})
+    e.options.access_log = true
+    e.handle_chain(.Get, "/users/:id", [user, never])
+    e.get("/missing", missing)
+    e.get("/loop", loop_forever)
+    e.get("/files/*path", file)
+    e.build()?
+}
+
+layer pressure.effects_tests.Db: pressure.Effects {
+    fn perform(op: str, input: str) -> str fails { pressure.EffectError } {
+        match op {
+            "db.user" => if input == "1" { "ada" } else { fail pressure.EffectError { message: "no user $input" } },
+            "db.greeting" => "hello, $input",
+            _ => fail pressure.EffectError { message: "no effect named $op" },
+        }
+    }
+}
+
+layer pressure.effects_tests.Site: http.App needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, pressure.Effects } fails { pressure.BuildError } {
+    let app: pressure.App<State> = site()?
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { app.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { app.respond_io(mut req) }
+}
+
+priv fn body_text(r: http.Response) -> str {
+    match r.body {
+        .Text(t) => t.clone(),
+        .Bytes(b) => std.bytes.to_str(b) ?? "",
+        _ => "",
+    }
+}
+
+test "perform runs effects and chains continuations" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, pressure.effects_tests.Db, pressure.effects_tests.Site } {
+        let ok = http.call(.Get, "/users/1")
+        assert ok.status == 200
+        assert body_text(ok) == "hello, ada"
+        let nf = http.call(.Get, "/users/2")
+        assert nf.status == 404
+        assert body_text(nf) == "no user 2"
+        let unknown = http.call(.Get, "/missing")
+        assert unknown.status == 500 && body_text(unknown) == "no effect named nope"
+        let looped = http.call(.Get, "/loop")
+        assert looped.status == 500 && body_text(looped) == "too many chained effects"
+        let log: str = std.sys.Stdio.Capture.stderr_text()?
+        assert log.contains("looking up 1\n") && log.contains("looking up 2\n")
+        assert log.contains("GET /users/1 200 ")
+    }
+}
+
+test "send_file serves from disk and refuses traversal" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, pressure.effects_tests.Db, pressure.effects_tests.Site } {
+        std.sys.Fs.make_dir_all("/www/docs")?
+        std.sys.write_text("/www/docs/a.txt", "file body")?
+        let r = http.call(.Get, "/files/docs/a.txt")
+        assert r.status == 200
+        assert body_text(r) == "file body"
+        assert (r.header("X-Served-By") ?? "") == "send_file"
+        assert http.call(.Get, "/files/../etc/passwd").status != 200
+        assert http.call(.Get, "/files/docs/none.txt").status == 404
+    }
+}
+
+test "pure servers answer 500 for routes that need effects" {
+    let s = pressure.Shard.new(site()?)
+    let r = s.call(.Get, "/users/1")
+    assert r.status == 500
+    assert r.body == "500 this route needs App.respond_io"
+}

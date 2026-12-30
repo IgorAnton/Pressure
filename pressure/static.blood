@@ -1,0 +1,134 @@
+/// Preloaded static files: [[Engine.static_dir]] reads a directory tree into memory once, at
+/// startup, so serving its files needs no I/O. They are answered on the zero-allocation path
+/// with a content type, an `ETag` and `Cache-Control`, and `If-None-Match` gets `304`.
+///
+/// Routes win over static files: a file is only looked up when no route matches the path.
+namespace pressure
+
+/// The most bytes one [[Engine.static_dir]] call loads, across all its files.
+pub const MAX_STATIC_BYTES: u64 = 64 * 1024 * 1024
+
+/// One preloaded file.
+pub struct StaticFile {
+    pub content_type: str,
+    pub etag: str,
+    pub body: Vec<u8>,
+}
+
+/// The in-memory file table: request path bytes -> index into `files`.
+pub struct StaticTable {
+    pub files: Vec<StaticFile> = [],
+    pub keys: Map<Vec<u8>, u32> = Map.new(),
+    pub bytes: u64 = 0,
+    /// `Cache-Control` sent with every file.
+    pub cache_control: str = "public, max-age=3600",
+}
+
+/// A static directory that could not be loaded.
+@derive(Show)
+pub enum StaticError {
+    /// Reading the directory or a file failed.
+    Io(str),
+    /// The files add up to more than [[MAX_STATIC_BYTES]].
+    TooLarge { bytes: u64 },
+}
+
+/// Loads every file under `dir` (recursively, skipping names that start with `.`) and serves
+/// each at `prefix` + its relative path: `static_dir("/assets", "./public")` serves
+/// `./public/css/site.css` at `/assets/css/site.css`. An `index.html` also answers its
+/// directory's path with and without the trailing `/`.
+pub fn Engine.static_dir<S>(mut e: Engine<S>, prefix: str, dir: str) needs { std.sys.Fs } fails { StaticError } {
+    let base: str = if prefix == "/" { "" } else if prefix.ends_with("/") { prefix[..prefix.len() - 1].clone() } else { prefix.clone() }
+    load_dir(mut e.statics, base, dir)?
+}
+
+priv fn load_dir(mut t: StaticTable, url: str, dir: str) needs { std.sys.Fs } fails { StaticError } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch {
+        err => fail StaticError.Io(std.text.show(err)),
+    }
+    for ent in entries {
+        if ent.name.starts_with(".") { continue }
+        let path: str = std.path.join(dir, ent.name)
+        let sub: str = "$url/${ent.name}"
+        match ent.kind {
+            .Dir => load_dir(mut t, sub, path)?,
+            .File => load_file(mut t, sub, path, ent.name == "index.html", url)?,
+            _ => (),
+        }
+    }
+}
+
+priv fn load_file(mut t: StaticTable, url: str, path: str, is_index: bool, dir_url: str) needs { std.sys.Fs } fails { StaticError } {
+    let left: u64 = if t.bytes < MAX_STATIC_BYTES { MAX_STATIC_BYTES - t.bytes } else { 0 }
+    let data: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(path, left + 1) catch {
+        err => fail StaticError.Io(std.text.show(err)),
+    }
+    t.bytes += data.len()
+    if t.bytes > MAX_STATIC_BYTES { fail StaticError.TooLarge { bytes: t.bytes } }
+    let body: Vec<u8> = std.bytes.Bytes.into_vec(move data)
+    let ct: str = std.mime.from_path(path) ?? std.mime.sniff(body)
+    let h: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+    h.push_u64_be(std.hash.xxh64(body, 0))
+    let etag: str = "\"${std.enc.hex_str(h.view_of())}\""
+    let idx: u32 = t.files.len().to_u32()
+    t.files.push(StaticFile { content_type: ct, etag, body })
+    t.keys.insert(std.bytes.of_str(url), idx)
+    if is_index {
+        let with_slash: str = "$dir_url/"
+        t.keys.insert(std.bytes.of_str(with_slash), idx)
+        if !dir_url.is_empty() { t.keys.insert(std.bytes.of_str(dir_url), idx) }
+    }
+}
+
+/// The preloaded file for request path `path`, or `None`.
+pub fn StaticTable.find(t: StaticTable, path: [u8]) -> Option<u32> {
+    let .Some(i) = t.keys.index_of_slice_opt(path) else { return .None }
+    .Some(t.keys.values_view()[i])
+}
+
+/// Writes preloaded file `idx` into `tx`: `304` when `if_none_match` names its `ETag`.
+/// `close` adds `Connection: close`; `head_only` leaves out the body.
+priv fn write_static(t: StaticTable, idx: u32, if_none_match: Option<str>, date: [u8], close: bool, head_only: bool, server: str, mut tx: std.bytes.Bytes) {
+    let f: view StaticFile = t.files[idx.to_u64()]
+    let not_modified: bool = if_none_match is .Some(v) && (v == f.etag || v == "*")
+    let code: u16 = if not_modified { 304u16 } else { 200u16 }
+    let r: http.ResponseWriter = http.begin_response(mut tx, code, date)
+    if !not_modified { let _ = r.header(mut tx, "Content-Type", f.content_type) }
+    let _ = r.header(mut tx, "ETag", f.etag)
+    if !t.cache_control.is_empty() { let _ = r.header(mut tx, "Cache-Control", t.cache_control) }
+    let _ = r.header(mut tx, "X-Content-Type-Options", "nosniff")
+    if !server.is_empty() { let _ = r.header(mut tx, "Server", server) }
+    if close { tx.push_str("Connection: close\r\n") }
+    if !not_modified {
+        tx.push_str("Content-Length: ")
+        tx.push_u64(f.body.len())
+        tx.push_str("\r\n")
+    }
+    http.finish_headers(mut tx, move r)
+    if !not_modified && !head_only { tx.push_bytes(f.body) }
+}
+
+/// Sets the `Cache-Control` value sent with preloaded files (`""` sends none).
+pub fn Engine.static_cache<S>(mut e: Engine<S>, value: str) {
+    e.statics.cache_control = value.clone()
+}
+
+/// The preloaded file answering `req` (routed by `http`, which found no route), as an
+/// `http.Response`, or `None`. Used by [[App.respond]] and [[App.respond_io]].
+pub fn App.static_response<S>(app: App<S>, req: http.Request) -> Option<http.Response> {
+    if app.statics.files.is_empty() || req.match_status != 404u16 { return .None }
+    if !(req.head.method is .Get | .Head) { return .None }
+    let .Some(idx) = app.statics.find(req.path()) else { return .None }
+    let f: view StaticFile = app.statics.files[idx.to_u64()]
+    let inm: Option<str> = req.header("If-None-Match")
+    let not_modified: bool = inm is .Some(v) && (v == f.etag || v == "*")
+    let r: http.Response = if not_modified {
+        http.Response.empty(304)
+    } else {
+        http.Response.bytes(200, f.body.clone()).with_content_type(f.content_type)
+    }
+    r = r.with_added_header("ETag", f.etag).with_added_header("X-Content-Type-Options", "nosniff")
+    if !app.statics.cache_control.is_empty() { r = r.with_added_header("Cache-Control", app.statics.cache_control) }
+    if !app.options.server_header.is_empty() { r = r.with_added_header("Server", app.options.server_header) }
+    .Some(r)
+}

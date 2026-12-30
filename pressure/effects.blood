@@ -1,0 +1,152 @@
+/// Effects as data. Handlers are pure functions, so instead of doing I/O they ask for it:
+///
+/// - [[Ctx.log]] records a log line.
+/// - [[Ctx.send_file]] answers with a file from disk.
+/// - [[Ctx.perform]] runs a named operation of your [[Effects]] layer (a database query, a cache
+///   lookup, an outgoing request), then calls a pure continuation with its result.
+///
+/// [[App.respond_io]] carries these out. It runs inside an `http.App` layer, which is where
+/// Blood lets code declare `needs`:
+///
+/// ```blood
+/// layer Site.Http: http.App needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, pressure.Effects } fails { pressure.BuildError } {
+///     let app: pressure.App<State> = site()?
+///     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { app.register(mut b)? }
+///     fn handle(mut req: http.Request) -> http.Response { app.respond_io(mut req) }
+/// }
+/// ```
+///
+/// The pure servers ([[run]], [[run_worker]]) answer `500` for a request that asks for
+/// `send_file` or `perform`, and drop log lines.
+namespace pressure
+
+/// The most `perform` rounds one request may chain (a continuation may perform again).
+pub const MAX_EFFECT_ROUNDS: u64 = 8
+
+
+/// A pending [[Ctx.send_file]]: `path` (a request-style path such as `css/site.css`) under the
+/// trusted directory `root`.
+pub struct FileSend {
+    pub root: str,
+    pub path: str,
+}
+
+/// An effect operation that failed. Its `message` reaches the continuation as `.Err(message)`.
+@derive(Show)
+pub struct EffectError {
+    pub message: str,
+}
+
+/// Your application's effects, keyed by name. Implement it with a layer that declares what it
+/// needs (`layer App.Db: pressure.Effects needs { ... } { fn perform(op, input) -> str ... }`),
+/// and match on `op` there. `input` and the result are text: JSON works well
+/// (`std.json.encode` / `std.json.decode`).
+pub service Effects default Effects.None {
+    fn perform(op: str, input: str) -> str fails { EffectError }
+}
+
+/// The default [[Effects]] layer: every operation fails with "no effect named ...".
+pub layer pressure.Effects.None: Effects {
+    fn perform(op: str, _input: str) -> str fails { EffectError } {
+        fail EffectError { message: "no effect named $op" }
+    }
+}
+
+/// Records `line` for the server log. [[App.respond_io]] writes it to stderr after the response
+/// is ready; the pure servers drop it.
+pub fn Ctx.log<S>(mut c: Ctx<S>, line: str) {
+    c.logs.push(line.clone())
+}
+
+/// Answers with the file at request-style `path` under the trusted directory `root`, with its
+/// content type, `ETag`, `Last-Modified` and range support from `http.serve_file`. Paths that
+/// try to leave `root` (`..`, encoded slashes, dotfiles) are refused. Needs [[App.respond_io]].
+pub fn Ctx.send_file<S>(mut c: Ctx<S>, root: str, path: str) {
+    c.file = .Some(FileSend { root: root.clone(), path: path.clone() })
+    c.needs_io = true
+}
+
+/// Runs effect `op` with `input` through the [[Effects]] layer once the current chain has
+/// finished, then calls `then(c, state, result)`. `then` writes the response, and may call
+/// `perform` again (up to [[MAX_EFFECT_ROUNDS]] times). The handlers after the current one do
+/// not run. Needs [[App.respond_io]].
+pub fn Ctx.perform<S>(mut c: Ctx<S>, op: str, input: str, then: fn(mut Ctx<S>, S, Result<str, str>)) {
+    c.has_pending = true
+    std.text.clear(mut c.pending_op)
+    c.pending_op.push(op)
+    std.text.clear(mut c.pending_input)
+    c.pending_input.push(input)
+    c.pending_then = then
+    c.needs_io = true
+    c.aborted = true
+}
+
+
+/// Like [[App.respond]], and carries out the request's effects: runs `perform` operations through
+/// [[Effects]] and their continuations, sends a file asked for with `send_file`, and writes log
+/// lines (plus an access-log line when `Options.access_log` is on) to stderr.
+pub fn App.respond_io<S>(app: App<S>, mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Effects } {
+    let started: u64 = std.sys.Clock.now()
+    let file_hit: Option<http.Response> = app.static_response(req)
+    if file_hit is .Some(r) {
+        if app.options.access_log {
+            let p: str = std.bytes.to_str(req.path()) ?? ""
+            std.sys.Stdio.eprintln("${method_name(req.head.method)} $p ${r.status} ${(std.sys.Clock.now() - started) / 1_000}us")
+        }
+        return r
+    }
+    let method: http.Method = req.head.method
+    let path: str = std.bytes.to_str(req.path()) ?? ""
+    let c: Ctx<S> = app.open_ctx(mut req)
+    c.next(app.state)
+    for _ in 0..MAX_EFFECT_ROUNDS {
+        if !c.has_pending { break }
+        c.has_pending = false
+        let result: Result<str, str> = try { .Ok(Effects.perform(c.pending_op, c.pending_input)?) } catch {
+            EffectError { message } => .Err(message),
+        }
+        c.aborted = false
+        c.index = c.chain_len
+        let then = c.pending_then
+        then(mut c, app.state, result)
+    }
+    if c.has_pending {
+        c.has_pending = false
+        c.text(500, "too many chained effects")
+    }
+    let out: Outcome = c.finish()
+    let Outcome { req: done, status, bufs: used, file, .. } = move out
+    let logs: Vec<str> = std.mem.take(mut used.logs)
+    let resp: http.Response = match move file {
+        .Some(FileSend { root, path: rel }) => {
+            let r: http.Response = http.serve_file(std.path.OsPath.from_str(root), rel, done)
+            let extra: str = used.headers.clone()
+            if !extra.is_empty() { r.headers.push(extra) }
+            r
+        },
+        .None => app.response_from(status, used),
+    }
+    req = move done
+    for line in logs { std.sys.Stdio.eprintln(line) }
+    if app.options.access_log {
+        let us: u64 = (std.sys.Clock.now() - started) / 1_000
+        std.sys.Stdio.eprintln("${method_name(method)} $path ${resp.status} ${us}us")
+    }
+    resp
+}
+
+/// Serves the `http.App` layer in scope (one that answers with [[App.respond_io]]) until Ctrl-C or
+/// SIGTERM, then drains for `config.drain_ms`. The effectful counterpart of [[run]].
+pub fn serve_io(config: Config) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    let listener: std.os.Fd = http.listen_on(config.addr, config.port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals: std.sys.SignalWatcher = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let options: http.ServeOptions = http.ServeOptions {
+        addr: config.addr,
+        config: config.limits,
+        max_conns: config.max_conns,
+        drain_ms: config.drain_ms,
+    }
+    http.serve_on_signals(listener, signals, options, { _now => .Continue })?
+}
