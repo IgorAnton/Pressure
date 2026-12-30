@@ -1,0 +1,324 @@
+/// The runtime: [[Shard]] serves one compiled [[App]] on one `http` reactor (an event loop over
+/// epoll, kqueue, IOCP or io_uring). [[run]] serves one reactor; [[run_worker]] runs one
+/// reactor per CPU core.
+///
+/// Each shard keeps a pool of request and response buffers. A request borrows them, the
+/// response is written straight into the connection's send buffer, and the buffers return to the
+/// pool, so a warm shard answers without allocating.
+namespace pressure
+
+/// Buffers larger than this are dropped after a request instead of being kept in the pool, so one
+/// large upload or response does not pin memory for the life of the server.
+pub const POOL_KEEP_BYTES: u64 = 65_536
+
+/// How the server listens and how many reactors it runs.
+pub struct Config {
+    /// IPv4 address in host byte order: `http.LOOPBACK` (default) or `http.ANY_ADDR`.
+    pub addr: u32 = 0x7f00_0001u32,
+    pub port: u16 = 8080u16,
+    /// Reactors for [[run_sharded]]: one per worker thread, each with its own listener
+    /// (`SO_REUSEPORT`). `0` means one per available CPU. [[run]] always uses one.
+    pub workers: u64 = 0,
+    /// Per-connection limits: body and head sizes, timeouts, keep-alive request count.
+    pub limits: http.Config = http.Config {},
+    /// Open connections held per reactor (`0` for the `http` default).
+    pub max_conns: u64 = 0,
+    /// How long open requests get to finish after Ctrl-C or SIGTERM.
+    pub drain_ms: u64 = 5_000,
+}
+
+/// One reactor's view of the app: the compiled app plus its buffer pool. It implements
+/// `http.Handler`, so any `http` serve loop can drive it.
+pub struct Shard<S> {
+    pub app: App<S>,
+    priv rx: std.bytes.Bytes,
+    priv pattern: str = "",
+    priv bufs: Buffers,
+    priv scratch: std.bytes.Bytes,
+}
+
+/// A shard serving `app` with an empty buffer pool.
+pub fn Shard.new<S>(move app: App<S>) -> Shard<S> {
+    Shard<S> { app, rx: std.bytes.Bytes.new(), bufs: Buffers.new(), scratch: std.bytes.Bytes.new() }
+}
+
+/// Consumes the shard and returns its app.
+pub fn Shard.into_app<S>(move h: Shard<S>) -> App<S> {
+    let Shard { app, .. } = move h
+    app
+}
+
+impl<S> http.Handler for Shard<S> {
+    fn check_head(mut _h: Self, _head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool {
+        true
+    }
+
+    fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        h.serve(req, rx, date, close, mut tx)
+    }
+}
+
+@derive(Copy)
+priv enum Routed {
+    Found { chain: u32, params: u8 },
+    WrongMethod,
+    Missing,
+}
+
+priv fn path_offset(head: http.RequestHead) -> u64 {
+    if head.authority.len == 0u32 {
+        head.target.off.to_u64()
+    } else {
+        head.authority.off.to_u64() + head.authority.len.to_u64()
+    }
+}
+
+priv fn span_end(sp: std.bytes.Span) -> u64 {
+    sp.off.to_u64() + sp.len.to_u64()
+}
+
+priv fn wire_end(req: http.WireRequest) -> u64 {
+    let e: u64 = span_end(req.head.target)
+    e = std.num.max(e, span_end(req.head.headers))
+    e = std.num.max(e, span_end(req.head.authority))
+    e = std.num.max(e, span_end(req.body))
+    std.num.max(e, span_end(req.trailers))
+}
+
+/// Answers one request: routes it, runs its chain and writes the response into `tx` (with
+/// `Connection: close` when `close`).
+pub fn Shard.serve<S>(mut h: Shard<S>, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+    let head: http.RequestHead = req.head
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
+    let allow: str = ""
+    let routed: Routed = {
+        let path: [u8] = http.path_bytes(rx, head)
+        match h.app.router.match_bytes(head.method, path, mut spans) {
+            http.MatchResult.Found { index, param_count } => Routed.Found { chain: h.app.ids[index], params: param_count },
+            http.MatchResult.WrongMethod { allow: a } => {
+                allow.push(a)
+                Routed.WrongMethod
+            },
+            http.MatchResult.NotFound => Routed.Missing,
+        }
+    }
+    if routed is .Missing && h.app.options.redirect_trailing_slash {
+        if redirect_slash(h.app.router, req, rx, date, close, h.app.options.server_header, mut h.scratch, mut tx) { return }
+    }
+    if routed is .WrongMethod && !h.app.options.handle_method_not_allowed {
+        routed = Routed.Missing
+    }
+
+    // Copy the request into the pooled receive buffer so the context owns what it borrows.
+    let own_rx: std.bytes.Bytes = std.mem.replace(mut h.rx, std.bytes.Bytes.new())
+    own_rx.clear()
+    let end: u64 = std.num.min(wire_end(req), rx.len())
+    own_rx.push_bytes(rx[..end])
+
+    let path_off: u64 = path_offset(head)
+    let params: [std.bytes.Span; 16] = [std.bytes.Span { off: 0u32, len: 0u32 }; 16]
+    let count: u8 = 0u8
+    if routed is .Found { params: n, .. } {
+        count = n
+        for i in 0..n.to_u64() {
+            let sp: http.ParamSpan = spans[i]
+            let off: u64 = if sp.len == 0u32 { path_off } else { path_off + sp.off.to_u64() }
+            params[i] = std.bytes.Span { off: off.to_u32(), len: sp.len }
+        }
+    }
+    let pattern: str = std.mem.take(mut h.pattern)
+    let (route_id, match_status): (u32, u16) = match routed {
+        .Found { chain, .. } => (chain, 200u16),
+        .WrongMethod => (http.NO_ROUTE, 405u16),
+        .Missing => (http.NO_ROUTE, 404u16),
+    }
+    let request: http.Request = http.Request {
+        head,
+        body_span: req.body,
+        trailers: req.trailers,
+        params,
+        param_count: count,
+        route_id,
+        match_status,
+        allow: allow.clone(),
+        pattern,
+        rx: own_rx,
+    }
+
+    let bufs: Buffers = std.mem.replace(mut h.bufs, Buffers.new())
+    let c: Ctx<S> = match routed {
+        .Found { chain, .. } => {
+            let ch: view Chain<S> = h.app.chains[chain.to_u64()]
+            Ctx.open<S>(move request, ch.fns, ch.len, ch.full_path, move bufs)
+        },
+        .WrongMethod => {
+            let ch: view Chain<S> = h.app.not_allowed
+            let c0: Ctx<S> = Ctx.open<S>(move request, ch.fns, ch.len, "", move bufs)
+            let _ = c0.header_set("Allow", allow)
+            c0
+        },
+        .Missing => {
+            let ch: view Chain<S> = h.app.not_found
+            Ctx.open<S>(move request, ch.fns, ch.len, "", move bufs)
+        },
+    }
+    c.next(h.app.state)
+    let out: Outcome = c.finish()
+    let Outcome { req: done, status, bufs: used } = move out
+    write_out(mut tx, status, used, date, close, head.method is .Head, h.app.options.server_header)
+
+    // Return the buffers to the pool, dropping any that grew too large.
+    used.clear()
+    if used.body.cap() > POOL_KEEP_BYTES { used.body = std.bytes.Bytes.new() }
+    h.bufs = move used
+    let p: str = std.mem.take(mut done.pattern)
+    std.text.clear(mut p)
+    h.pattern = move p
+    let back: std.bytes.Bytes = done.into_rx()
+    back.clear()
+    if back.cap() <= POOL_KEEP_BYTES { h.rx = move back }
+}
+
+/// On a `404`, tries the path with its trailing slash added or removed. When that path is
+/// routed, writes a redirect to it (`301` for `GET`/`HEAD`, `308` otherwise) and returns `true`.
+priv fn redirect_slash(router: http.Router, req: http.WireRequest, rx: [u8], date: [u8], close: bool, server: str, mut alt: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bool {
+    let path: [u8] = http.path_bytes(rx, req.head)
+    let n: u64 = path.len()
+    if n == 0 || (n == 1 && path[0] == '/') { return false }
+    alt.clear()
+    if path[n - 1] == '/' {
+        alt.push_bytes(path[..n - 1])
+    } else {
+        alt.push_bytes(path)
+        alt.push_byte('/')
+    }
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
+    let hit: bool = router.match_bytes(req.head.method, alt.view_of(), mut spans) is http.MatchResult.Found { .. }
+    if !hit { return false }
+    let location: str = std.bytes.to_str(alt.view_of()) ?? ""
+    if location.is_empty() || location.starts_with("//") { return false }
+    let tstart: u64 = req.head.target.off.to_u64()
+    let tend: u64 = span_end(req.head.target)
+    let qat: u64 = tstart + req.head.path_len.to_u64()
+    if qat < tend && tend <= rx.len() {
+        location.push(std.bytes.to_str(rx[qat..tend]) ?? "")
+    }
+    let code: u16 = if req.head.method is .Get | .Head { 301u16 } else { 308u16 }
+    let bufs: Buffers = Buffers.new()
+    bufs.headers.push("Location: ")
+    bufs.headers.push(location)
+    bufs.headers.push("\r\n")
+    write_out(mut tx, code, bufs, date, close, req.head.method is .Head, server)
+    true
+}
+
+priv fn write_out(mut tx: std.bytes.Bytes, status: u16, bufs: Buffers, date: [u8], close: bool, head_only: bool, server: str) {
+    let code: u16 = if status < 100u16 || status > 999u16 { 500u16 } else { status }
+    let has_body: bool = code >= 200u16 && code != 204u16 && code != 304u16
+    let r: http.ResponseWriter = http.begin_response(mut tx, code, date)
+    if has_body && !bufs.content_type.is_empty() {
+        let _ = r.header(mut tx, "Content-Type", bufs.content_type)
+    }
+    if !server.is_empty() {
+        let _ = r.header(mut tx, "Server", server)
+    }
+    if !bufs.headers.is_empty() {
+        r.header_lines(mut tx, bufs.headers)
+    }
+    if close { tx.push_str("Connection: close\r\n") }
+    if code >= 200u16 && code != 204u16 && code != 304u16 {
+        tx.push_str("Content-Length: ")
+        tx.push_u64(bufs.body.len())
+        tx.push_str("\r\n")
+    }
+    http.finish_headers(mut tx, move r)
+    if has_body && !head_only && !bufs.body.is_empty() {
+        tx.push_bytes(bufs.body.view_of())
+    }
+}
+
+/// Serves `app` on one reactor until Ctrl-C or SIGTERM, then gives open requests
+/// `config.drain_ms` to finish. Handlers share `app.state`
+/// directly, with no locks needed for read-only state.
+pub fn run<S>(move app: App<S>, config: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    let listener: std.os.Fd = http.listen_on(config.addr, config.port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals: std.sys.SignalWatcher = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let shard: Shard<S> = Shard.new<S>(move app)
+    let options: http.ServeOptions = http.ServeOptions {
+        addr: config.addr,
+        config: config.limits,
+        max_conns: config.max_conns,
+        drain_ms: config.drain_ms,
+    }
+    http.serve_on_signals_handler_plain<Shard<S>>(listener, mut shard, signals, options)?
+}
+
+/// Builds `engine` and serves it on this thread with its own `SO_REUSEPORT` listener until the
+/// enclosing task scope is cancelled: one worker of a multi-core, shared-nothing server.
+/// Start one per core from `main`; see [[worker_count]] and
+/// [[wait_for_shutdown]]:
+///
+/// ```blood
+/// race {
+///     std.tasks.for_n_unordered(n, n) { id => let _ = try pressure.run_worker(app(id), cfg) },
+///     pressure.wait_for_shutdown()?,
+/// }
+/// ```
+///
+/// The kernel spreads new connections across the workers' listeners. Each worker owns its own
+/// app and state, so workers never contend on a lock.
+pub fn run_worker<S: std.Storable>(move engine: Engine<S>, config: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, BuildError } {
+    let shard: Shard<S> = Shard.new<S>(engine.build()?)
+    // Windows has no SO_REUSEPORT: there a worker takes the port alone.
+    let listener: std.os.Fd = if std.os.windows() {
+        http.listen_on(config.addr, config.port)?
+    } else {
+        http.listen_reuseport_on(config.addr, config.port)?
+    }
+    defer { std.sys.Net.close(move listener) ?? () }
+    std.sys.Net.set_nonblocking(listener, true)?
+    serve_loop<Shard<S>>(listener, mut shard, config)?
+}
+
+/// How many workers to start for `config`: `config.workers`, or one per CPU when it is `0`.
+/// Always `1` on Windows, which has no `SO_REUSEPORT` load balancing.
+pub fn worker_count(config: Config) -> u64 needs { std.tasks.Tasks } {
+    if std.os.windows() { return 1 }
+    if config.workers == 0 { std.tasks.Tasks.width() } else { config.workers }
+}
+
+/// Returns once Ctrl-C (SIGINT) or SIGTERM arrives. Race it against the workers to stop them
+/// all: the losing arm of a `race` is cancelled, which ends every worker's serve loop.
+pub fn wait_for_shutdown() needs { std.sys.Signals } fails { std.sys.IoError } {
+    let signals: std.sys.SignalWatcher = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    loop {
+        if std.sys.Signals.wait(signals, .Some(100_000_000u64))? is .Some(_) { break }
+    }
+}
+
+/// How long one reactor turn may wait before it checks for cancellation again.
+priv const TURN_CAP_MS: u64 = 100
+
+/// Open connections per reactor when `Config.max_conns` is `0` (the `http` default).
+pub const DEFAULT_MAX_CONNS: u64 = 10_000
+
+/// One reactor's serve loop for a worker thread: waits for socket readiness with a fresh clock
+/// reading each turn (capped at [[TURN_CAP_MS]] so cancellation is noticed), dispatches ready
+/// connections to `handler`, and returns once the enclosing task scope is cancelled.
+priv fn serve_loop<H: http.Handler + ?Discard>(listener: std.os.Fd, mut handler: H, config: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let raw: i32 = listener.borrow().raw_fd()
+    let sockets: http.SocketTransport = http.SocketTransport { listener: raw }
+    let max_conns: u64 = if config.max_conns == 0 { DEFAULT_MAX_CONNS } else { config.max_conns }
+    let reactor: http.Reactor = http.Reactor.open(config.limits, raw, max_conns)?
+    defer reactor.close_sockets(sockets)
+    let date: http.DateCache = http.DateCache.new()
+    while !std.tasks.scope_cancelled() {
+        let before_ms: u64 = std.sys.Clock.now() / 1_000_000
+        reactor.wait_until(before_ms, .Some(TURN_CAP_MS))?
+        let now: http.Now = date.now()
+        reactor.dispatch_with_sockets(sockets, mut handler, now)?
+    }
+}

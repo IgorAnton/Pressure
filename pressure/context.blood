@@ -1,0 +1,494 @@
+/// The per-request context handlers and middleware receive:
+/// request accessors (`param`, `query`, `header`, `bind_json`, ...), response writers (`json`,
+/// `text`, `data`, `redirect`, ...), the middleware chain (`next`, `abort`), and request-scoped
+/// keys (`set`, `get`).
+///
+/// A `Ctx` owns every buffer it touches. The server lends it pooled buffers for one request and
+/// takes them back afterwards, so a warm server answers without allocating.
+namespace pressure
+
+/// The most handlers one route may chain: global middleware, group middleware and the handler.
+pub const MAX_CHAIN: u64 = 16
+
+/// A handler or middleware: it reads the request from `c`, writes the response into `c`, and
+/// borrows the application state `state`. Middleware calls `c.next(state)` to run the rest of
+/// the chain, or `c.abort()` to stop it.
+pub struct Ctx<S> {
+    /// The routed request. Its `rx` buffer holds the raw bytes every accessor borrows from.
+    pub req: http.Request,
+    priv chain: [fn(mut Ctx<S>, S); 16],
+    priv chain_len: u8 = 0u8,
+    priv index: u8 = 0u8,
+    priv aborted: bool = false,
+    priv status: u16 = 200u16,
+    priv content_type: str = "",
+    priv headers: str = "",
+    priv body: std.bytes.Bytes,
+    priv keys: Vec<(str, str)> = [],
+    priv full_path: str = "",
+    priv errors: Vec<str> = [],
+}
+
+/// Buffers a `Ctx` borrows for one request and hands back afterwards, so the next request can
+/// reuse their capacity.
+/// After [[Ctx.finish]] they hold the response: `content_type`, `headers` (CRLF-terminated
+/// lines) and `body`.
+pub struct Buffers {
+    pub body: std.bytes.Bytes,
+    pub headers: str = "",
+    pub content_type: str = "",
+    pub full_path: str = "",
+    pub keys: Vec<(str, str)> = [],
+    pub errors: Vec<str> = [],
+}
+
+/// An empty set of buffers.
+pub fn Buffers.new() -> Buffers {
+    Buffers { body: std.bytes.Bytes.new() }
+}
+
+/// Clears every buffer, keeping its capacity.
+pub fn Buffers.clear(mut b: Buffers) {
+    b.body.clear()
+    std.text.clear(mut b.headers)
+    std.text.clear(mut b.content_type)
+    std.text.clear(mut b.full_path)
+    b.keys.clear()
+    b.errors.clear()
+}
+
+/// What a finished request produced: the request (to recycle its receive buffer), the response
+/// status, and the buffers holding the response's content type, header lines and body.
+pub struct Outcome {
+    pub req: http.Request,
+    pub status: u16,
+    pub bufs: Buffers,
+}
+
+/// Builds the context for `req` that will run `chain[0..len]`. Takes the pooled buffers in
+/// `bufs` (cleared); [[Ctx.finish]] gives them back.
+pub fn Ctx.open<S>(move req: http.Request, chain: [fn(mut Ctx<S>, S); 16], len: u8, full_path: str, move bufs: Buffers) -> Ctx<S> {
+    let Buffers { body, headers, content_type, full_path: fp, keys, errors } = move bufs
+    fp.push(full_path)
+    Ctx<S> {
+        req,
+        chain,
+        chain_len: len,
+        body,
+        headers,
+        content_type,
+        keys,
+        full_path: fp,
+        errors,
+    }
+}
+
+/// Ends the request, returning the request, the response status and the buffers holding the
+/// response.
+pub fn Ctx.finish<S>(move c: Ctx<S>) -> Outcome {
+    let Ctx { req, status, content_type, headers, body, keys, full_path, errors, .. } = move c
+    Outcome { req, status, bufs: Buffers { body, headers, content_type, full_path, keys, errors } }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The middleware chain
+// ---------------------------------------------------------------------------------------------
+
+/// Runs the remaining handlers of the chain, in order, until one aborts. Middleware calls this
+/// to wrap the rest of the chain: code before `next` runs on the way in, code after it on the way
+/// out. The server starts the chain by calling `next` once.
+pub fn Ctx.next<S>(mut c: Ctx<S>, state: S) {
+    loop {
+        if c.aborted || c.index >= c.chain_len { break }
+        let h = c.chain[c.index.to_u64()]
+        c.index += 1u8
+        h(mut c, state)
+    }
+}
+
+/// Stops the chain: handlers after the current one do not run. Middleware that already called
+/// `next` still finishes its own code.
+pub fn Ctx.abort<S>(mut c: Ctx<S>) {
+    c.aborted = true
+}
+
+/// Stops the chain and answers `status` with its standard reason text.
+pub fn Ctx.abort_with_status<S>(mut c: Ctx<S>, status: u16) {
+    c.aborted = true
+    c.status = status
+    c.content_type = ""
+    c.body.clear()
+    c.body.push_str(status_text(status))
+}
+
+/// Stops the chain and answers `status` with `value` as JSON.
+pub fn Ctx.abort_with_json<S, T: std.Json>(mut c: Ctx<S>, status: u16, value: T) {
+    c.aborted = true
+    c.json(status, value)
+}
+
+/// Whether the chain was aborted.
+pub fn Ctx.is_aborted<S>(c: Ctx<S>) -> bool {
+    c.aborted
+}
+
+/// Records an error message for later middleware. Errors do not change the
+/// response by themselves.
+pub fn Ctx.error<S>(mut c: Ctx<S>, message: str) {
+    c.errors.push(message.clone())
+}
+
+/// The errors recorded with [[Ctx.error]] during this request, oldest first.
+pub fn Ctx.errors<S>(c: Ctx<S>) -> [str] from { c } {
+    c.errors.view_of()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Request accessors
+// ---------------------------------------------------------------------------------------------
+
+/// The request method.
+pub fn Ctx.method<S>(c: Ctx<S>) -> http.Method {
+    c.req.head.method
+}
+
+/// The request path without its query (`/users/42`), or `""` when it is not UTF-8.
+pub fn Ctx.path<S>(c: Ctx<S>) -> str {
+    std.bytes.to_str(c.req.path()) ?? ""
+}
+
+/// The matched route's pattern as registered (`/users/:id`), or `""` for unmatched requests.
+pub fn Ctx.full_path<S>(c: Ctx<S>) -> view str from { c } {
+    c.full_path[..]
+}
+
+/// The value of path parameter `name` (`:name`, `*name` or `{name}`), or `""` when the route has
+/// no such parameter. A catch-all keeps its leading `/`.
+pub fn Ctx.param<S>(c: Ctx<S>, name: str) -> str {
+    let .Some(slot) = param_slot(c.full_path, name) else { return "" }
+    let raw: str = c.req.param(slot) ?? ""
+    if wildcard_named(c.full_path, name) {
+        let out: str = std.text.with_capacity(raw.len() + 1)
+        out.push("/")
+        out.push(raw)
+        return out
+    }
+    raw
+}
+
+priv fn wildcard_named(pattern: str, name: str) -> bool {
+    let n: u64 = pattern.len()
+    let k: u64 = name.len()
+    if n < k + 2 { return false }
+    let at: u64 = n - k - 1
+    pattern.byte(at) == '*' && pattern.byte(at - 1) == '/' && pattern[at + 1..] == name
+}
+
+/// The raw query string without the leading `?`, or `""`.
+pub fn Ctx.raw_query<S>(c: Ctx<S>) -> str {
+    std.bytes.to_str(c.req.query()) ?? ""
+}
+
+/// The first decoded value of query parameter `key`, or `None` when absent or malformed.
+pub fn Ctx.query<S>(c: Ctx<S>, key: str) -> Option<str> {
+    let raw: str = c.raw_query()
+    find_param(raw, key)
+}
+
+/// The first decoded value of query parameter `key`, or `fallback`.
+pub fn Ctx.default_query<S>(c: Ctx<S>, key: str, fallback: str) -> str {
+    c.query(key) ?? fallback.clone()
+}
+
+/// Query parameter `key` parsed as an unsigned integer, or `None` when absent or not a number.
+pub fn Ctx.query_u64<S>(c: Ctx<S>, key: str) -> Option<u64> {
+    let .Some(v) = c.query(key) else { return .None }
+    let n: u64 = std.num.parse_u64(v) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    .Some(n)
+}
+
+/// Every decoded value of query parameter `key`, in order.
+pub fn Ctx.query_all<S>(c: Ctx<S>, key: str) -> Vec<str> {
+    let raw: str = c.raw_query()
+    let out: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        let p: std.url.Param = std.url.next_param(raw, mut at) catch {
+            NotFound {} => break,
+            std.Malformed { .. } => break,
+        }
+        if p.key == key { out.push(move p.value) }
+    }
+    out
+}
+
+priv fn find_param(raw: str, key: str) -> Option<str> {
+    let at: u64 = 0
+    loop {
+        let p: std.url.Param = std.url.next_param(raw, mut at) catch {
+            NotFound {} => return .None,
+            std.Malformed { .. } => return .None,
+        }
+        if p.key == key { return .Some(move p.value) }
+    }
+}
+
+/// The first value of request header `name` (case-insensitive), or `None`.
+pub fn Ctx.header<S>(c: Ctx<S>, name: str) -> Option<str> {
+    c.req.header(name)
+}
+
+/// The request's `Content-Type` without parameters (`application/json`), or `""`.
+pub fn Ctx.content_type<S>(c: Ctx<S>) -> str {
+    let .Some(v) = c.req.header("Content-Type") else { return "" }
+    let end: u64 = std.text.find_byte_in(v, 0, v.len(), ';')
+    v[..end].trim()
+}
+
+/// The `Authorization: Bearer` token, or `None`.
+pub fn Ctx.bearer<S>(c: Ctx<S>) -> Option<str> {
+    c.req.bearer()
+}
+
+/// The value of cookie `name` from the `Cookie` header, or `None`.
+pub fn Ctx.cookie<S>(c: Ctx<S>, name: str) -> Option<str> {
+    let .Some(raw) = c.req.header("Cookie") else { return .None }
+    for part in raw.split(";") {
+        let kv: str = part.trim()
+        let eq: u64 = std.text.find_byte_in(kv, 0, kv.len(), '=')
+        if eq < kv.len() && kv[..eq] == name { return .Some(kv[eq + 1..].clone()) }
+    }
+    .None
+}
+
+/// The client address from `X-Forwarded-For` (first entry) or `X-Real-Ip`, or `""` when neither
+/// is present. Only trust these headers behind a proxy you control.
+pub fn Ctx.client_ip<S>(c: Ctx<S>) -> str {
+    if c.req.header("X-Forwarded-For") is .Some(v) {
+        let end: u64 = std.text.find_byte_in(v, 0, v.len(), ',')
+        let first: str = v[..end].trim()
+        if !first.is_empty() { return first }
+    }
+    c.req.header("X-Real-Ip") ?? ""
+}
+
+/// The raw request body.
+pub fn Ctx.body_bytes<S>(c: Ctx<S>) -> [u8] from { c } {
+    c.req.body_bytes()
+}
+
+/// The request body as UTF-8 text, or `""` when it is not UTF-8.
+pub fn Ctx.body_text<S>(c: Ctx<S>) -> str {
+    std.bytes.to_str(c.req.body_bytes()) ?? ""
+}
+
+/// A request body that could not be bound.
+@derive(Show, Eq)
+pub struct BindError {
+    pub message: str,
+}
+
+/// Decodes the request body as JSON `T`. Fails [[BindError]] when the
+/// body is not the expected JSON; the response is left for the caller to choose.
+pub fn Ctx.bind_json<S, T: std.Json>(c: Ctx<S>) -> T fails { BindError } {
+    let text: str = std.bytes.to_str(c.req.body_bytes()) catch {
+        std.Malformed { .. } => fail BindError { message: "body is not UTF-8" },
+    }
+    std.json.decode<T>(text) catch {
+        e => fail BindError { message: std.text.show(e) },
+    }
+}
+
+/// The first decoded value of form field `key` in an `application/x-www-form-urlencoded`
+/// body, or `None`.
+pub fn Ctx.post_form<S>(c: Ctx<S>, key: str) -> Option<str> {
+    let raw: str = std.bytes.to_str(c.req.body_bytes()) ?? ""
+    find_param(raw, key)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Request-scoped keys
+// ---------------------------------------------------------------------------------------------
+
+/// Stores `value` under `key` for the rest of this request, replacing an earlier value.
+pub fn Ctx.set<S>(mut c: Ctx<S>, key: str, value: str) {
+    for kv in mut c.keys {
+        if kv.0 == key {
+            kv.1 = value.clone()
+            return
+        }
+    }
+    c.keys.push((key.clone(), value.clone()))
+}
+
+/// The value stored under `key` with [[Ctx.set]], or `None`.
+pub fn Ctx.get<S>(c: Ctx<S>, key: str) -> Option<str> {
+    for kv in c.keys {
+        if kv.0 == key { return .Some(kv.1.clone()) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Response writers
+// ---------------------------------------------------------------------------------------------
+
+/// Sets the response status without writing a body.
+pub fn Ctx.status<S>(mut c: Ctx<S>, status: u16) {
+    c.status = status
+}
+
+/// The response status set so far (`200` until a handler changes it).
+pub fn Ctx.response_status<S>(c: Ctx<S>) -> u16 {
+    c.status
+}
+
+/// The response body written so far.
+pub fn Ctx.response_body<S>(c: Ctx<S>) -> [u8] from { c } {
+    c.body.view_of()
+}
+
+/// Adds the response header `name: value`. Returns `false` and adds nothing when the name is
+/// not a valid token or the value holds CR, LF or NUL. `Content-Type`, `Content-Length` and
+/// `Connection` are managed by the server: set the content type through the writers.
+pub fn Ctx.header_set<S>(mut c: Ctx<S>, name: str, value: str) -> bool {
+    if !valid_header(name, value) { return false }
+    if reserved_header(name) { return false }
+    c.headers.push(name)
+    c.headers.push(": ")
+    c.headers.push(value)
+    c.headers.push("\r\n")
+    true
+}
+
+/// Writes `text` as `text/plain; charset=utf-8` with `status`.
+pub fn Ctx.text<S>(mut c: Ctx<S>, status: u16, text: str) {
+    c.status = status
+    c.set_type("text/plain; charset=utf-8")
+    c.body.clear()
+    c.body.push_str(text)
+}
+
+/// Writes `value` encoded as JSON with `status`. Encodes straight into the pooled body buffer.
+pub fn Ctx.json<S, T: std.Json>(mut c: Ctx<S>, status: u16, value: T) {
+    c.status = status
+    c.set_type("application/json")
+    let raw: std.bytes.Bytes = std.mem.replace(mut c.body, std.bytes.Bytes.new())
+    raw.clear()
+    let w: std.json.Writer = std.json.Writer.from_bytes(move raw)
+    w.value<T>(value)
+    c.body = w.finish_bytes()
+}
+
+/// Writes pre-encoded JSON text with `status`.
+pub fn Ctx.json_raw<S>(mut c: Ctx<S>, status: u16, json: str) {
+    c.status = status
+    c.set_type("application/json")
+    c.body.clear()
+    c.body.push_str(json)
+}
+
+/// Writes `html` as `text/html; charset=utf-8` with `status`.
+pub fn Ctx.html<S>(mut c: Ctx<S>, status: u16, html: str) {
+    c.status = status
+    c.set_type("text/html; charset=utf-8")
+    c.body.clear()
+    c.body.push_str(html)
+}
+
+/// Writes raw `bytes` as `content_type` with `status`.
+pub fn Ctx.data<S>(mut c: Ctx<S>, status: u16, content_type: str, bytes: [u8]) {
+    c.status = status
+    c.set_type(content_type)
+    c.body.clear()
+    c.body.push_bytes(bytes)
+}
+
+/// Appends `text` to the body written so far, keeping the status and content type.
+pub fn Ctx.write<S>(mut c: Ctx<S>, text: str) {
+    if c.content_type.is_empty() { c.set_type("text/plain; charset=utf-8") }
+    c.body.push_str(text)
+}
+
+/// Answers `status` (`301`, `302`, `303`, `307` or `308`) with `Location: location`. Returns
+/// `false` and changes nothing when `location` holds CR, LF or NUL.
+pub fn Ctx.redirect<S>(mut c: Ctx<S>, status: u16, location: str) -> bool {
+    if !valid_header("Location", location) { return false }
+    c.status = status
+    c.headers.push("Location: ")
+    c.headers.push(location)
+    c.headers.push("\r\n")
+    c.content_type = ""
+    c.body.clear()
+    true
+}
+
+/// Answers `204 No Content`.
+pub fn Ctx.no_content<S>(mut c: Ctx<S>) {
+    c.status = 204u16
+    c.content_type = ""
+    c.body.clear()
+}
+
+/// Sets cookie `name=value` with `Path=/; HttpOnly; SameSite=Lax`, plus `Max-Age` when
+/// `max_age_secs > 0` and `Secure` when `secure`. Returns `false` when the name or value holds
+/// a byte cookies forbid.
+pub fn Ctx.set_cookie<S>(mut c: Ctx<S>, name: str, value: str, max_age_secs: u64 = 0, secure: bool = false) -> bool {
+    if !cookie_safe(name) || name.is_empty() || !cookie_safe(value) { return false }
+    let line: str = std.text.with_capacity(name.len() + value.len() + 48)
+    line.push(name)
+    line.push("=")
+    line.push(value)
+    line.push("; Path=/; HttpOnly; SameSite=Lax")
+    if max_age_secs > 0 {
+        line.push("; Max-Age=")
+        std.text.push_u64(mut line, max_age_secs)
+    }
+    if secure { line.push("; Secure") }
+    c.header_set("Set-Cookie", line)
+}
+
+priv fn Ctx.set_type<S>(mut c: Ctx<S>, ct: str) {
+    if c.content_type != ct {
+        std.text.clear(mut c.content_type)
+        c.content_type.push(ct)
+    }
+}
+
+priv fn cookie_safe(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b <= ' ' || b >= 127 || b == ';' || b == ',' || b == '"' || b == '\\' { return false }
+    }
+    true
+}
+
+priv fn valid_header(name: str, value: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '!' || b == '#' || b == '$' || b == '%'
+            || b == '&' || b == '\'' || b == '*' || b == '+' || b == '^' || b == '`' || b == '|' || b == '~'
+        if !ok { return false }
+    }
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        if b == '\r' || b == '\n' || b == '\0' { return false }
+    }
+    true
+}
+
+priv fn reserved_header(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "content-length")
+        || std.text.eq_ignore_ascii_case(name, "content-type")
+        || std.text.eq_ignore_ascii_case(name, "connection")
+        || std.text.eq_ignore_ascii_case(name, "transfer-encoding")
+}
+
+/// The standard reason phrase for `status` (`"Not Found"` for `404`).
+pub fn status_text(status: u16) -> str {
+    http.reason(status)
+}

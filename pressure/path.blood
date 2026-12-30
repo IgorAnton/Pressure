@@ -1,0 +1,84 @@
+/// Route path helpers: joining group prefixes, translating colon-style patterns
+/// (`/users/:id/*rest`) to the `http` router's syntax (`/users/{id}/*rest`), and finding the
+/// capture slot of a named parameter.
+namespace pressure
+
+/// Joins a group prefix and a relative route path: exactly one `/` between
+/// them, and a trailing `/` on `rel` is kept.
+pub fn join_paths(base: str, rel: str) -> str {
+    if rel.is_empty() {
+        return if base.is_empty() { "/" } else { base.clone() }
+    }
+    let out: str = std.text.with_capacity(base.len() + rel.len() + 1)
+    if base.is_empty() || base == "/" {
+        if !rel.starts_with("/") { out.push("/") }
+        out.push(rel)
+        return out
+    }
+    if base.ends_with("/") {
+        out.push(base[..base.len() - 1])
+    } else {
+        out.push(base)
+    }
+    if !rel.starts_with("/") { out.push("/") }
+    out.push(rel)
+    out
+}
+
+/// Translates a colon-style pattern to the `http` router's syntax: a `:name` segment becomes
+/// `{name}`. `*name` catch-alls, `{name}` captures and literal segments pass through unchanged.
+pub fn to_router_pattern(pattern: str) -> str {
+    let out: str = std.text.with_capacity(pattern.len() + 8)
+    let n: u64 = pattern.len()
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = pattern.byte(i)
+        let at_seg_start: bool = i == 0 || pattern.byte(i - 1) == '/'
+        if b == ':' && at_seg_start {
+            let j: u64 = i + 1
+            while j < n && pattern.byte(j) != '/' { j += 1 }
+            out.push("{")
+            out.push(pattern[i + 1..j])
+            out.push("}")
+            i = j
+        } else {
+            let j: u64 = i + 1
+            while j < n && pattern.byte(j) != '/' && !(pattern.byte(j) == ':' && pattern.byte(j - 1) == '/') { j += 1 }
+            out.push(pattern[i..j])
+            i = j
+        }
+    }
+    out
+}
+
+/// The capture slot of the parameter `name` in `pattern` (`:name` / `*name` or `{name}`
+/// syntax), counted left to right, or `None` when `pattern` has no such parameter.
+pub fn param_slot(pattern: str, name: str) -> Option<u64> {
+    let n: u64 = pattern.len()
+    let slot: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if pattern.byte(i) == '/' {
+            i += 1
+            continue
+        }
+        let j: u64 = i
+        while j < n && pattern.byte(j) != '/' { j += 1 }
+        let first: u8 = pattern.byte(i)
+        if first == ':' || first == '*' {
+            if pattern[i + 1..j] == name { return .Some(slot) }
+            slot += 1
+        } else {
+            let open: u64 = std.text.find_byte_in(pattern, i, j, '{')
+            if open < j {
+                let close: u64 = std.text.find_byte_in(pattern, open, j, '}')
+                if close < j {
+                    if pattern[open + 1..close] == name { return .Some(slot) }
+                    slot += 1
+                }
+            }
+        }
+        i = j
+    }
+    .None
+}

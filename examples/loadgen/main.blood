@@ -1,0 +1,70 @@
+/// A small HTTP/1.1 load generator: `loadgen <port> <path> <connections> <requests-per-conn>`.
+/// Each connection runs on its own task, sends keep-alive requests one after another and reads
+/// each full response (by `Content-Length`) before sending the next.
+namespace loadgen
+
+priv fn content_length(head: [u8]) -> u64 {
+    let text: str = std.bytes.to_str(head) ?? ""
+    let at: u64 = text.find("Content-Length: ") ?? return 0
+    let start: u64 = at + 16
+    let end: u64 = text.find_from("\r", start) ?? text.len()
+    std.num.parse_u64(text[start..end]) ?? 0
+}
+
+priv fn find_head_end(b: [u8]) -> Option<u64> {
+    if b.len() < 4 { return .None }
+    for i in 0..b.len() - 3 {
+        if b[i] == '\r' && b[i + 1] == '\n' && b[i + 2] == '\r' && b[i + 3] == '\n' { return .Some(i + 4) }
+    }
+    .None
+}
+
+priv fn one_conn(port: u16, request: [u8], count: u64) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001u32), port)
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .None)?
+    defer { std.sys.Net.close(move fd) ?? () }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let ok: u64 = 0
+    for _ in 0..count {
+        std.sys.Net.send(fd, request)?
+        rx.clear()
+        loop {
+            let n: u64 = std.sys.Net.recv_upto(fd, mut rx, 4096)?
+            if n == 0 { return ok }
+            if find_head_end(rx.view_of()) is .Some(h) {
+                let need: u64 = h + content_length(rx.view_of()[..h])
+                if rx.len() >= need {
+                    if rx.view_of()[9] == '2' { ok += 1 }
+                    break
+                }
+            }
+        }
+    }
+    ok
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let args = std.os.args()
+    let port: u16 = (std.num.parse_u64(args.get_cloned(0) ?? "8080") ?? 8080).to_u16()
+    let path: str = args.get_cloned(1) ?? "/plaintext"
+    let conns: u64 = std.num.parse_u64(args.get_cloned(2) ?? "64") ?? 64
+    let per: u64 = std.num.parse_u64(args.get_cloned(3) ?? "2000") ?? 2000
+    let request: str = "GET $path HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let done: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let failed: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let start: u64 = std.sys.Clock.now()
+        std.tasks.for_n_unordered(conns, std.num.min(conns, 64)) { _i =>
+            let r: Result<u64, std.sys.IoError> = try one_conn(port, request, per)
+            match r {
+                .Ok(n) => { let _ = done.fetch_add(n, .Relaxed) },
+                .Err(_) => { let _ = failed.fetch_add(1, .Relaxed) },
+            }
+        }
+        let elapsed_ns: u64 = std.sys.Clock.now() - start
+        let total: u64 = done.load(.Acquire)
+        let rps: u64 = if elapsed_ns > 0 { total * 1_000_000_000 / elapsed_ns } else { 0 }
+        std.sys.Stdio.eprintln("$total ok responses, ${failed.load(.Acquire)} failed connections, ${elapsed_ns / 1_000_000} ms, $rps req/s")
+    }
+    0
+}

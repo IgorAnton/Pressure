@@ -1,0 +1,37 @@
+namespace pressure.adapter_tests
+
+pub struct State { pub greeting: str }
+
+priv fn hi(mut c: pressure.Ctx<State>, s: State) {
+    c.text(200, "${s.greeting} ${c.param("name")}")
+}
+
+priv fn site() -> pressure.App<State> fails { pressure.BuildError } {
+    let e = pressure.Engine.new(State { greeting: "hi" })
+    e.use(pressure.secure_headers<State>())
+    e.get("/hi/:name", hi)
+    e.get("/effect/*path", hi)
+    e.build()?
+}
+
+layer pressure.adapter_tests.Site: http.App fails { pressure.BuildError } {
+    let app: pressure.App<State> = site()?
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { app.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_pattern() == .Some("/effect/*path") { return http.Response.text(200, "handled by the layer") }
+        app.respond(mut req)
+    }
+}
+
+test "an app runs inside an http.App layer" {
+    provide { pressure.adapter_tests.Site } {
+        let r = http.call(.Get, "/hi/ada")
+        assert r.status == 200
+        assert r.body is .Text(t) && t == "hi ada" || r.body is .Bytes(b) && b == std.bytes.of_str("hi ada")
+        assert (r.header("X-Frame-Options") ?? "") == "DENY"
+        let e = http.call(.Get, "/effect/x")
+        assert e.body is .Text(t) && t == "handled by the layer"
+        assert http.call(.Get, "/missing").status == 404
+        assert http.call(.Post, "/hi/ada").status == 405
+    }
+}

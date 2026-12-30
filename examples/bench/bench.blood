@@ -1,0 +1,129 @@
+/// Benchmarks and allocation checks for the request path, without sockets: a request is parsed
+/// once, then served again and again by a warm shard straight into a send buffer.
+namespace bench
+
+pub struct State {
+    pub hits: std.sync.Atomic<u64>,
+}
+
+@derive(std.Json)
+pub struct Msg {
+    pub message: str,
+    pub id: u64,
+}
+
+priv fn plaintext(mut c: pressure.Ctx<State>, _s: State) {
+    c.text(200, "Hello, World!")
+}
+
+priv fn json(mut c: pressure.Ctx<State>, _s: State) {
+    c.json(200, Msg { message: "Hello, World!", id: 1 })
+}
+
+priv fn user(mut c: pressure.Ctx<State>, s: State) {
+    let _ = s.hits.fetch_add(1, .Relaxed)
+    let id: u64 = std.num.parse_u64(c.param("id")) ?? 0
+    c.json(200, Msg { message: c.default_query("q", "none"), id })
+}
+
+priv fn pass(mut c: pressure.Ctx<State>, s: State) {
+    c.next(s)
+}
+
+priv fn shard() -> Option<pressure.Shard<State>> {
+    let e = pressure.Engine.new(State { hits: std.sync.Atomic.new(0u64) })
+    e.use(pass)
+    e.get("/plaintext", plaintext)
+    e.get("/json", json)
+    e.get("/users/:id", user)
+    for i in 0..50 { e.get("/static/route/$i", plaintext) }
+    let api = e.group("/api/v1")
+    api.use(pass)
+    api.get("/orgs/:org/repos/:repo/issues/:num", user)
+    e.mount(move api)
+    let app = e.build() catch {
+        err => {
+            dbg(err)
+            return .None
+        },
+    }
+    .Some(pressure.Shard.new(move app))
+}
+
+priv const DATE: [u8; 37] = b"Date: Thu, 01 Jan 2026 00:00:00 GMT\r\n"
+
+priv fn parse(raw: str) -> Option<(http.WireRequest, std.bytes.Bytes)> {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let scan: u64 = 0
+    match http.next_request(rx.view_of(), mut scan, 1_048_576) {
+        http.Parsed.Whole { req } => .Some((req, rx)),
+        _ => .None,
+    }
+}
+
+priv fn run_bench(mut b: std.perf.Bencher, raw: str) -> u64 {
+    let .Some(s) = shard() else { return 0 }
+    let .Some((req, rx)) = parse(raw) else { return 0 }
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let total: u64 = 0
+    while b.step() {
+        tx.clear()
+        s.serve(req, rx.view_of(), DATE, false, mut tx)
+        total = total.wrapping_add(tx.len())
+    }
+    total
+}
+
+pub fn bench_plaintext(mut b: std.perf.Bencher) -> u64 {
+    run_bench(mut b, "GET /plaintext HTTP/1.1\r\nHost: x\r\n\r\n")
+}
+
+pub fn bench_json(mut b: std.perf.Bencher) -> u64 {
+    run_bench(mut b, "GET /json HTTP/1.1\r\nHost: x\r\n\r\n")
+}
+
+pub fn bench_params_query(mut b: std.perf.Bencher) -> u64 {
+    run_bench(mut b, "GET /users/12345?q=pressure HTTP/1.1\r\nHost: x\r\nUser-Agent: bench\r\nAccept: */*\r\n\r\n")
+}
+
+pub fn bench_deep_group_route(mut b: std.perf.Bencher) -> u64 {
+    run_bench(mut b, "GET /api/v1/orgs/anomaly/repos/blood/issues/42 HTTP/1.1\r\nHost: x\r\n\r\n")
+}
+
+pub fn bench_not_found(mut b: std.perf.Bencher) -> u64 {
+    run_bench(mut b, "GET /nope/nothing HTTP/1.1\r\nHost: x\r\n\r\n")
+}
+
+priv fn allocs_per_request(raw: str) -> u64 {
+    // Returns u64.MAX when setup fails, so the tests fail loudly.
+    let .Some(s) = shard() else { return std.u64.MAX }
+    let .Some((req, rx)) = parse(raw) else { return std.u64.MAX }
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    for _ in 0..8 {
+        tx.clear()
+        s.serve(req, rx.view_of(), DATE, false, mut tx)
+    }
+    let before: u64 = std.perf.heap_allocs()
+    for _ in 0..1000 {
+        tx.clear()
+        s.serve(req, rx.view_of(), DATE, false, mut tx)
+    }
+    (std.perf.heap_allocs() - before) / 1000
+}
+
+test "a warm shard serves plaintext without allocating" {
+    assert allocs_per_request("GET /plaintext HTTP/1.1\r\nHost: x\r\n\r\n") == 0
+}
+
+test "a warm shard serves json without allocating" {
+    assert allocs_per_request("GET /json HTTP/1.1\r\nHost: x\r\n\r\n") == 0
+}
+
+test "a warm shard serves params and query without allocating" {
+    assert allocs_per_request("GET /users/12345?q=pressure HTTP/1.1\r\nHost: x\r\n\r\n") == 0
+}
+
+test "a warm shard serves 404s without allocating" {
+    assert allocs_per_request("GET /nope/nothing HTTP/1.1\r\nHost: x\r\n\r\n") == 0
+}

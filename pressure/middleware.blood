@@ -1,0 +1,54 @@
+/// Built-in middleware. Each one is a function returning the middleware for your state type:
+/// `e.use(pressure.cors_any<State>())`.
+namespace pressure
+
+priv fn cors_any_mw<S>(mut c: Ctx<S>, s: S) {
+    let _ = c.header_set("Access-Control-Allow-Origin", "*")
+    if c.method() is .Options && c.header("Access-Control-Request-Method") is .Some(_) {
+        let _ = c.header_set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+        let requested: str = c.header("Access-Control-Request-Headers") ?? ""
+        if !requested.is_empty() { let _ = c.header_set("Access-Control-Allow-Headers", requested) }
+        let _ = c.header_set("Access-Control-Max-Age", "600")
+        c.no_content()
+        c.abort()
+        return
+    }
+    c.next(s)
+}
+
+/// CORS for a public API: allows every origin without credentials, and answers preflight
+/// `OPTIONS` requests with `204` before routing reaches a handler (so use it as global
+/// middleware with [[Engine.use]]).
+pub fn cors_any<S>() -> fn(mut Ctx<S>, S) {
+    { c, s => cors_any_mw<S>(mut c, s) }
+}
+
+priv fn secure_headers_mw<S>(mut c: Ctx<S>, s: S) {
+    let _ = c.header_set("X-Content-Type-Options", "nosniff")
+    let _ = c.header_set("X-Frame-Options", "DENY")
+    let _ = c.header_set("Referrer-Policy", "strict-origin-when-cross-origin")
+    let _ = c.header_set("Cross-Origin-Opener-Policy", "same-origin")
+    c.next(s)
+}
+
+/// Adds conservative security headers to every response: `X-Content-Type-Options: nosniff`,
+/// `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin` and
+/// `Cross-Origin-Opener-Policy: same-origin`.
+pub fn secure_headers<S>() -> fn(mut Ctx<S>, S) {
+    { c, s => secure_headers_mw<S>(mut c, s) }
+}
+
+priv fn request_id_mw<S>(mut c: Ctx<S>, s: S) {
+    let id: str = c.header("X-Request-Id") ?? ""
+    if !id.is_empty() && id.len() <= 128 {
+        let _ = c.header_set("X-Request-Id", id)
+        c.set("request_id", id)
+    }
+    c.next(s)
+}
+
+/// Echoes an incoming `X-Request-Id` (up to 128 bytes) on the response and stores it under
+/// the key `request_id` for later handlers.
+pub fn request_id<S>() -> fn(mut Ctx<S>, S) {
+    { c, s => request_id_mw<S>(mut c, s) }
+}

@@ -1,0 +1,61 @@
+namespace hello
+
+/// Shared application state: every handler borrows it.
+pub struct State {
+    pub visits: std.sync.Atomic<u64>,
+}
+
+@derive(std.Json)
+pub struct Greeting {
+    pub message: str,
+    pub visit: u64,
+}
+
+priv fn index(mut c: pressure.Ctx<State>, _s: State) {
+    c.html(200, "<h1>Pressure</h1><p>Try <a href=\"/hello/ada\">/hello/ada</a></p>")
+}
+
+priv fn hello(mut c: pressure.Ctx<State>, s: State) {
+    let n: u64 = s.visits.fetch_add(1, .Relaxed) + 1
+    c.json(200, Greeting { message: "hello ${c.param("name")}", visit: n })
+}
+
+priv fn plaintext(mut c: pressure.Ctx<State>, _s: State) {
+    c.text(200, "Hello, World!")
+}
+
+pub fn app() -> pressure.App<State> fails { pressure.BuildError } {
+    let e = pressure.Engine.new(State { visits: std.sync.Atomic.new(0u64) })
+    e.options.server_header = "pressure"
+    e.get("/", index)
+    e.get("/hello/:name", hello)
+    e.get("/plaintext", plaintext)
+    e.build()?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let a: pressure.App<State> = app() catch {
+        e => {
+            std.sys.Stdio.eprintln("bad routes: ${e}")
+            return 1
+        },
+    }
+    try {
+        provide { std.sys.Host } {
+            std.sys.Stdio.eprintln("pressure listening on http://127.0.0.1:8080")
+            pressure.run(move a, pressure.Config { port: 8080 })?
+        }
+        0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("server error: ${e}")
+            1
+        },
+    }
+}
+
+test "the example app answers" {
+    let s = pressure.Shard.new(app()?)
+    assert s.call(.Get, "/hello/ada").body == "{\"message\":\"hello ada\",\"visit\":1}"
+    assert s.call(.Get, "/plaintext").header("Server") == .Some("pressure")
+}

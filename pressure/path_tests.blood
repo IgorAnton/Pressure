@@ -1,0 +1,29 @@
+namespace pressure
+
+test "join_paths puts one slash between prefix and path" {
+    assert join_paths("", "/ping") == "/ping"
+    assert join_paths("/", "/ping") == "/ping"
+    assert join_paths("/api", "/users") == "/api/users"
+    assert join_paths("/api/", "/users") == "/api/users"
+    assert join_paths("/api", "users") == "/api/users"
+    assert join_paths("/api", "/users/") == "/api/users/"
+    assert join_paths("/api", "") == "/api"
+    assert join_paths("", "") == "/"
+}
+
+test "to_router_pattern rewrites colon params" {
+    assert to_router_pattern("/users/:id") == "/users/{id}"
+    assert to_router_pattern("/users/:id/posts/:post") == "/users/{id}/posts/{post}"
+    assert to_router_pattern("/static/*path") == "/static/*path"
+    assert to_router_pattern("/a/{b}/c") == "/a/{b}/c"
+    assert to_router_pattern("/time:now") == "/time:now"
+    assert to_router_pattern("/") == "/"
+}
+
+test "param_slot counts captures left to right" {
+    assert param_slot("/users/:id/posts/:post", "id") == .Some(0)
+    assert param_slot("/users/:id/posts/:post", "post") == .Some(1)
+    assert param_slot("/files/*path", "path") == .Some(0)
+    assert param_slot("/a/{x}.json/:y", "y") == .Some(1)
+    assert param_slot("/users/:id", "nope") == .None
+}

@@ -1,0 +1,303 @@
+/// The route table: an [[Engine]] collects routes, route [[Group]]s and middleware,
+/// then [[Engine.build]] compiles them into an immutable [[App]] the server runs.
+///
+/// Middleware order is fixed when the app is built: global middleware (`Engine.use`) first, then
+/// each enclosing group's middleware in the order it was added, then the route's own handlers.
+namespace pressure
+
+/// One registered route before compilation.
+pub struct RouteDef<S> {
+    pub method: http.Method,
+    pub any: bool = false,
+    pub path: str,
+    pub handlers: Vec<fn(mut Ctx<S>, S)>,
+}
+
+/// A set of routes sharing a path prefix and middleware. Make one with
+/// [[Engine.group]] or [[Group.group]], add routes, then hand it back with [[Engine.mount]].
+pub struct Group<S> {
+    pub prefix: str,
+    priv middleware: Vec<fn(mut Ctx<S>, S)>,
+    priv routes: Vec<RouteDef<S>>,
+    priv children: Vec<Group<S>>,
+}
+
+/// Settings that change how an app answers.
+pub struct Options {
+    /// Answer `405 Method Not Allowed` with an `Allow` header when the path exists under another
+    /// method. When `false`, such requests get `404`.
+    pub handle_method_not_allowed: bool = true,
+    /// Redirect `/path/` to `/path` (and the reverse) when only the other form is registered,
+    /// with `301` for `GET`/`HEAD` and `308` otherwise.
+    pub redirect_trailing_slash: bool = true,
+    /// A `Server` header added to every response, or `""` for none.
+    pub server_header: str = "",
+}
+
+/// The route table under construction. `S` is the application state every
+/// handler borrows: put shared resources such as atomics or `std.sync.Shared` values in it.
+pub struct Engine<S> {
+    pub state: S,
+    pub options: Options = Options {},
+    priv root: Group<S>,
+    priv global: Vec<fn(mut Ctx<S>, S)>,
+    priv no_route: Vec<fn(mut Ctx<S>, S)>,
+    priv no_method: Vec<fn(mut Ctx<S>, S)>,
+}
+
+/// A failure to build an [[App]] from an [[Engine]].
+@derive(Show)
+pub enum BuildError {
+    /// The `http` router refused the table (duplicate or ambiguous routes, bad patterns).
+    Conflict(str),
+    /// A route chains more than [[MAX_CHAIN]] handlers.
+    ChainTooLong { path: str, count: u64 },
+    /// A route has no handler.
+    NoHandler { path: str },
+}
+
+/// A new engine whose handlers borrow `state`.
+pub fn Engine.new<S>(move state: S) -> Engine<S> {
+    Engine<S> { state, root: Group.new<S>(""), global: [], no_route: [], no_method: [] }
+}
+
+/// Adds global middleware: it runs first on every request, including unmatched ones.
+pub fn Engine.use<S>(mut e: Engine<S>, mw: fn(mut Ctx<S>, S)) {
+    e.global.push(mw)
+}
+
+/// Sets the handler for requests that match no route. Global middleware runs
+/// before it. Without one, unmatched requests get `404 page not found`.
+pub fn Engine.no_route<S>(mut e: Engine<S>, h: fn(mut Ctx<S>, S)) {
+    e.no_route.push(h)
+}
+
+/// Sets the handler for requests whose path exists only under other methods. The `Allow`
+/// header is added for it.
+pub fn Engine.no_method<S>(mut e: Engine<S>, h: fn(mut Ctx<S>, S)) {
+    e.no_method.push(h)
+}
+
+/// A route group under `prefix` with no middleware of its own.
+pub fn Engine.group<S>(_e: Engine<S>, prefix: str) -> Group<S> {
+    Group.new<S>(prefix)
+}
+
+/// Adds every route of `g` (and of the groups mounted into it) to the engine.
+pub fn Engine.mount<S>(mut e: Engine<S>, move g: Group<S>) {
+    e.root.children.push(move g)
+}
+
+/// Registers `h` for `method` requests to `path`.
+pub fn Engine.handle<S>(mut e: Engine<S>, method: http.Method, path: str, h: fn(mut Ctx<S>, S)) {
+    e.root.handle(method, path, h)
+}
+
+/// Registers the chain `handlers` (route middleware, then the handler) for `method` requests
+/// to `path`.
+pub fn Engine.handle_chain<S>(mut e: Engine<S>, method: http.Method, path: str, handlers: [fn(mut Ctx<S>, S)]) {
+    e.root.handle_chain(method, path, handlers)
+}
+
+/// Registers `h` for `GET` requests to `path`. `HEAD` requests are answered by it too.
+pub fn Engine.get<S>(mut e: Engine<S>, path: str, h: fn(mut Ctx<S>, S)) { e.root.handle(.Get, path, h) }
+/// Registers `h` for `POST` requests to `path`.
+pub fn Engine.post<S>(mut e: Engine<S>, path: str, h: fn(mut Ctx<S>, S)) { e.root.handle(.Post, path, h) }
+/// Registers `h` for `PUT` requests to `path`.
+pub fn Engine.put<S>(mut e: Engine<S>, path: str, h: fn(mut Ctx<S>, S)) { e.root.handle(.Put, path, h) }
+/// Registers `h` for `PATCH` requests to `path`.
+pub fn Engine.patch<S>(mut e: Engine<S>, path: str, h: fn(mut Ctx<S>, S)) { e.root.handle(.Patch, path, h) }
+/// Registers `h` for `DELETE` requests to `path`.
+pub fn Engine.delete<S>(mut e: Engine<S>, path: str, h: fn(mut Ctx<S>, S)) { e.root.handle(.Delete, path, h) }
+/// Registers `h` for `HEAD` requests to `path`.
+pub fn Engine.head<S>(mut e: Engine<S>, path: str, h: fn(mut Ctx<S>, S)) { e.root.handle(.Head, path, h) }
+/// Registers `h` for `OPTIONS` requests to `path`.
+pub fn Engine.options<S>(mut e: Engine<S>, path: str, h: fn(mut Ctx<S>, S)) { e.root.handle(.Options, path, h) }
+/// Registers `h` for every common method on `path`.
+pub fn Engine.any<S>(mut e: Engine<S>, path: str, h: fn(mut Ctx<S>, S)) { e.root.any(path, h) }
+
+/// A new group under `prefix`.
+pub fn Group.new<S>(prefix: str) -> Group<S> {
+    Group<S> { prefix: prefix.clone(), middleware: [], routes: [], children: [] }
+}
+
+/// A child group under `prefix` (joined to this group's prefix) that inherits this group's
+/// middleware as it is now. Mount it with [[Group.mount]] or [[Engine.mount]].
+pub fn Group.group<S>(g: Group<S>, prefix: str) -> Group<S> {
+    let mws: Vec<fn(mut Ctx<S>, S)> = []
+    for m in g.middleware { mws.push(m) }
+    Group<S> { prefix: join_paths(g.prefix, prefix), middleware: mws, routes: [], children: [] }
+}
+
+/// Adds `child`'s routes to this group. `child`'s prefix and middleware are already complete,
+/// so it keeps them as they are.
+pub fn Group.mount<S>(mut g: Group<S>, move child: Group<S>) {
+    g.children.push(move child)
+}
+
+/// Adds middleware to this group: it runs on every route registered in the group after this call.
+pub fn Group.use<S>(mut g: Group<S>, mw: fn(mut Ctx<S>, S)) {
+    g.middleware.push(mw)
+}
+
+/// Registers `h` for `method` requests to `path` under the group's prefix.
+pub fn Group.handle<S>(mut g: Group<S>, method: http.Method, path: str, h: fn(mut Ctx<S>, S)) {
+    let hs: Vec<fn(mut Ctx<S>, S)> = []
+    for m in g.middleware { hs.push(m) }
+    hs.push(h)
+    g.routes.push(RouteDef<S> { method, path: join_paths(g.prefix, path), handlers: hs })
+}
+
+/// Registers the chain `handlers` for `method` requests to `path` under the group's prefix.
+pub fn Group.handle_chain<S>(mut g: Group<S>, method: http.Method, path: str, handlers: [fn(mut Ctx<S>, S)]) {
+    let hs: Vec<fn(mut Ctx<S>, S)> = []
+    for m in g.middleware { hs.push(m) }
+    for h in handlers { hs.push(h) }
+    g.routes.push(RouteDef<S> { method, path: join_paths(g.prefix, path), handlers: hs })
+}
+
+/// Registers `h` for every common method on `path`.
+pub fn Group.any<S>(mut g: Group<S>, path: str, h: fn(mut Ctx<S>, S)) {
+    let hs: Vec<fn(mut Ctx<S>, S)> = []
+    for m in g.middleware { hs.push(m) }
+    hs.push(h)
+    g.routes.push(RouteDef<S> { method: .Get, any: true, path: join_paths(g.prefix, path), handlers: hs })
+}
+
+/// Registers `h` for `GET` requests to `path`. `HEAD` requests are answered by it too.
+pub fn Group.get<S>(mut g: Group<S>, path: str, h: fn(mut Ctx<S>, S)) { g.handle(.Get, path, h) }
+/// Registers `h` for `POST` requests to `path`.
+pub fn Group.post<S>(mut g: Group<S>, path: str, h: fn(mut Ctx<S>, S)) { g.handle(.Post, path, h) }
+/// Registers `h` for `PUT` requests to `path`.
+pub fn Group.put<S>(mut g: Group<S>, path: str, h: fn(mut Ctx<S>, S)) { g.handle(.Put, path, h) }
+/// Registers `h` for `PATCH` requests to `path`.
+pub fn Group.patch<S>(mut g: Group<S>, path: str, h: fn(mut Ctx<S>, S)) { g.handle(.Patch, path, h) }
+/// Registers `h` for `DELETE` requests to `path`.
+pub fn Group.delete<S>(mut g: Group<S>, path: str, h: fn(mut Ctx<S>, S)) { g.handle(.Delete, path, h) }
+/// Registers `h` for `HEAD` requests to `path`.
+pub fn Group.head<S>(mut g: Group<S>, path: str, h: fn(mut Ctx<S>, S)) { g.handle(.Head, path, h) }
+/// Registers `h` for `OPTIONS` requests to `path`.
+pub fn Group.options<S>(mut g: Group<S>, path: str, h: fn(mut Ctx<S>, S)) { g.handle(.Options, path, h) }
+
+// ---------------------------------------------------------------------------------------------
+// Compilation
+// ---------------------------------------------------------------------------------------------
+
+/// One route's compiled handler chain.
+pub struct Chain<S> {
+    pub fns: [fn(mut Ctx<S>, S); 16],
+    pub len: u8,
+    pub full_path: str,
+}
+
+/// A compiled, immutable application: the router, every route's handler chain, and the state.
+/// Build one with [[Engine.build]]; serve it with [[run]] or test it with [[App.call]].
+pub struct App<S> {
+    pub state: S,
+    pub options: Options,
+    priv router: http.Router,
+    priv chains: Vec<Chain<S>>,
+    /// Router id -> index into `chains`.
+    priv ids: Vec<u32>,
+    priv defs: Vec<(http.Method, str)>,
+    priv not_found: Chain<S>,
+    priv not_allowed: Chain<S>,
+}
+
+priv const ANY_METHODS: [http.Method; 7] = [.Get, .Post, .Put, .Patch, .Delete, .Options, .Trace]
+
+priv fn flatten<S>(move g: Group<S>, mut out: Vec<RouteDef<S>>) {
+    let Group { routes, children, .. } = move g
+    for r in move routes { out.push(move r) }
+    for c in move children { flatten<S>(move c, mut out) }
+}
+
+priv fn make_chain<S>(global: [fn(mut Ctx<S>, S)], local: [fn(mut Ctx<S>, S)], path: str, fallback: fn(mut Ctx<S>, S)) -> Chain<S> fails { BuildError } {
+    let total: u64 = global.len() + local.len()
+    if total > MAX_CHAIN { fail BuildError.ChainTooLong { path: path.clone(), count: total } }
+    let fns: [fn(mut Ctx<S>, S); 16] = [fallback; 16]
+    let n: u64 = 0
+    for f in global {
+        fns[n] = f
+        n += 1
+    }
+    for f in local {
+        fns[n] = f
+        n += 1
+    }
+    Chain<S> { fns, len: n.to_u8(), full_path: path.clone() }
+}
+
+priv fn default_not_found<S>(mut c: Ctx<S>, _s: S) {
+    c.text(404u16, "404 page not found")
+}
+
+priv fn default_not_allowed<S>(mut c: Ctx<S>, _s: S) {
+    c.text(405u16, "405 method not allowed")
+}
+
+priv fn not_found_fn<S>() -> fn(mut Ctx<S>, S) {
+    { c, s => default_not_found<S>(mut c, s) }
+}
+
+priv fn not_allowed_fn<S>() -> fn(mut Ctx<S>, S) {
+    { c, s => default_not_allowed<S>(mut c, s) }
+}
+
+/// Compiles the engine into an [[App]]. Fails when routes conflict, a pattern is malformed, or a
+/// chain is longer than [[MAX_CHAIN]].
+pub fn Engine.build<S>(move e: Engine<S>) -> App<S> fails { BuildError } {
+    let Engine { state, options, root, global, no_route, no_method } = move e
+    let defs: Vec<RouteDef<S>> = []
+    flatten<S>(move root, mut defs)
+    let nf: fn(mut Ctx<S>, S) = not_found_fn<S>()
+    let na: fn(mut Ctx<S>, S) = not_allowed_fn<S>()
+    let b: http.RouterBuilder = http.RouterBuilder.new()
+    let chains: Vec<Chain<S>> = []
+    let ids: Vec<u32> = []
+    let table: Vec<(http.Method, str)> = []
+    for d in defs {
+        if d.handlers.is_empty() { fail BuildError.NoHandler { path: d.path.clone() } }
+        let last: fn(mut Ctx<S>, S) = d.handlers[d.handlers.len() - 1]
+        let chain: Chain<S> = make_chain<S>(global, d.handlers, d.path, last)?
+        let chain_idx: u32 = chains.len().to_u32()
+        chains.push(move chain)
+        let pattern: str = to_router_pattern(d.path)
+        if d.any {
+            for m in ANY_METHODS {
+                let id: u32 = ids.len().to_u32()
+                b.add(m, pattern, id) catch {
+                    err => fail BuildError.Conflict(std.text.show(err)),
+                }
+                ids.push(chain_idx)
+                table.push((m, d.path.clone()))
+            }
+        } else {
+            let id: u32 = ids.len().to_u32()
+            b.add(d.method, pattern, id) catch {
+                err => fail BuildError.Conflict(std.text.show(err)),
+            }
+            ids.push(chain_idx)
+            table.push((d.method, d.path.clone()))
+        }
+    }
+    let router: http.Router = b.compile() catch {
+        err => fail BuildError.Conflict(std.text.show(err)),
+    }
+    let not_found: Chain<S> = if no_route.is_empty() {
+        make_chain<S>(global, [nf], "", nf)?
+    } else {
+        make_chain<S>(global, no_route, "", nf)?
+    }
+    let not_allowed: Chain<S> = if no_method.is_empty() {
+        make_chain<S>(global, [na], "", na)?
+    } else {
+        make_chain<S>(global, no_method, "", na)?
+    }
+    App<S> { state, options, router, chains, ids, defs: table, not_found, not_allowed }
+}
+
+/// Every registered route as `(method, path)`, in registration order.
+pub fn App.routes<S>(app: App<S>) -> [(http.Method, str)] from { app } {
+    app.defs.view_of()
+}

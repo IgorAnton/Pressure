@@ -1,0 +1,243 @@
+namespace pressure.tests
+
+// ---------------------------------------------------------------------------------------------
+// A small app used across the tests
+// ---------------------------------------------------------------------------------------------
+
+pub struct State {
+    pub hits: std.sync.Atomic<u64>,
+    pub token: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct User {
+    pub id: u64,
+    pub name: str,
+}
+
+@derive(std.Json)
+pub struct BadRequest {
+    pub error: str,
+}
+
+@derive(std.Json)
+pub struct NewUser {
+    pub name: str,
+}
+
+priv fn ping(mut c: pressure.Ctx<State>, _s: State) {
+    c.text(200, "pong")
+}
+
+priv fn user(mut c: pressure.Ctx<State>, _s: State) {
+    let id: u64 = std.num.parse_u64(c.param("id")) ?? 0
+    c.json(200, User { id, name: c.default_query("name", "anon") })
+}
+
+priv fn create(mut c: pressure.Ctx<State>, _s: State) {
+    let draft: NewUser = c.bind_json<State, NewUser>() catch {
+        pressure.BindError { message } => {
+            c.json(400, BadRequest { error: message })
+            return
+        },
+    }
+    c.json(201, User { id: 7, name: draft.name })
+}
+
+priv fn files(mut c: pressure.Ctx<State>, _s: State) {
+    c.text(200, c.param("path"))
+}
+
+priv fn count(mut c: pressure.Ctx<State>, s: State) {
+    let n: u64 = s.hits.fetch_add(1, .SeqCst) + 1
+    c.text(200, "hits=$n")
+}
+
+priv fn trace_mw(mut c: pressure.Ctx<State>, s: State) {
+    c.set("trace", "in")
+    c.next(s)
+    let _ = c.header_set("X-Trace", c.get("trace") ?? "none")
+}
+
+priv fn auth(mut c: pressure.Ctx<State>, s: State) {
+    let ok: bool = c.bearer() is .Some(t) && t == s.token
+    if !ok {
+        c.abort_with_status(401)
+        return
+    }
+    c.set("user", "admin")
+}
+
+priv fn secret(mut c: pressure.Ctx<State>, _s: State) {
+    c.text(200, "hello ${c.get("user") ?? "?"}")
+}
+
+priv fn moved(mut c: pressure.Ctx<State>, _s: State) {
+    let _ = c.redirect(302, "/ping")
+}
+
+priv fn teapot(mut c: pressure.Ctx<State>, _s: State) {
+    c.json_raw(404, "{\"error\":\"nothing here\"}")
+}
+
+priv fn build() -> pressure.Shard<State> fails { pressure.BuildError } {
+    let e = pressure.Engine.new(State { hits: std.sync.Atomic.new(0u64), token: "s3cret" })
+    e.use(trace_mw)
+    e.get("/ping", ping)
+    e.get("/users/:id", user)
+    e.post("/users", create)
+    e.get("/files/*path", files)
+    e.any("/count", count)
+    e.get("/old", moved)
+    e.get("/slash/", ping)
+    let api = e.group("/api")
+    api.use(auth)
+    api.get("/secret", secret)
+    let v2 = api.group("/v2")
+    v2.get("/secret", secret)
+    e.mount(move api)
+    e.mount(move v2)
+    e.no_route(teapot)
+    pressure.Shard.new(e.build()?)
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+test "a static route answers text" {
+    let s = build()?
+    let r = s.call(.Get, "/ping")
+    assert r.status == 200
+    assert r.body == "pong"
+    assert r.header("Content-Type") == .Some("text/plain; charset=utf-8")
+    assert r.header("Content-Length") == .Some("4")
+}
+
+test "path params and query defaults reach the handler" {
+    let s = build()?
+    let r = s.call(.Get, "/users/42?name=ada%20l")
+    assert r.status == 200
+    assert r.body == "{\"id\":42,\"name\":\"ada l\"}"
+    let r2 = s.call(.Get, "/users/5")
+    assert r2.body == "{\"id\":5,\"name\":\"anon\"}"
+}
+
+test "json bodies bind and bad json is answered by the handler" {
+    let s = build()?
+    let r = s.call(.Post, "/users", "Content-Type: application/json\r\n", "{\"name\":\"grace\"}")
+    assert r.status == 201
+    assert r.body == "{\"id\":7,\"name\":\"grace\"}"
+    let bad = s.call(.Post, "/users", "", "{nope")
+    assert bad.status == 400
+    assert bad.body.starts_with("{\"error\":")
+}
+
+test "catch-all params keep the leading slash" {
+    let s = build()?
+    let r = s.call(.Get, "/files/css/site.css")
+    assert r.body == "/css/site.css"
+}
+
+test "state is shared across requests and any matches every method" {
+    let s = build()?
+    let _ = s.call(.Get, "/count")
+    let _ = s.call(.Post, "/count")
+    let r = s.call(.Delete, "/count")
+    assert r.body == "hits=3"
+}
+
+test "global middleware wraps the handler on the way in and out" {
+    let s = build()?
+    let r = s.call(.Get, "/ping")
+    assert r.header("X-Trace") == .Some("in")
+}
+
+test "group middleware aborts unauthenticated requests" {
+    let s = build()?
+    let denied = s.call(.Get, "/api/secret")
+    assert denied.status == 401
+    assert denied.body == "Unauthorized"
+    let ok = s.call(.Get, "/api/secret", "Authorization: Bearer s3cret\r\n")
+    assert ok.status == 200
+    assert ok.body == "hello admin"
+}
+
+test "nested groups inherit prefix and middleware" {
+    let s = build()?
+    assert s.call(.Get, "/api/v2/secret").status == 401
+    assert s.call(.Get, "/api/v2/secret", "Authorization: Bearer s3cret\r\n").body == "hello admin"
+}
+
+test "unknown paths use the no_route handler behind global middleware" {
+    let s = build()?
+    let r = s.call(.Get, "/nope")
+    assert r.status == 404
+    assert r.body == "{\"error\":\"nothing here\"}"
+    assert r.header("X-Trace") == .Some("in")
+}
+
+test "wrong methods get 405 with Allow" {
+    let s = build()?
+    let r = s.call(.Put, "/ping")
+    assert r.status == 405
+    assert (r.header("Allow") ?? "").contains("GET")
+}
+
+test "HEAD answers with the GET length and no body" {
+    let s = build()?
+    let r = s.call(.Head, "/ping")
+    assert r.status == 200
+    assert r.header("Content-Length") == .Some("4")
+    assert r.body == ""
+}
+
+test "redirects set Location" {
+    let s = build()?
+    let r = s.call(.Get, "/old")
+    assert r.status == 302
+    assert r.header("Location") == .Some("/ping")
+}
+
+test "trailing slashes redirect to the registered form" {
+    let s = build()?
+    let r = s.call(.Get, "/ping/?x=1")
+    assert r.status == 301
+    assert r.header("Location") == .Some("/ping?x=1")
+    let r2 = s.call(.Get, "/slash")
+    assert r2.status == 301
+    assert r2.header("Location") == .Some("/slash/")
+}
+
+test "a warm shard serves many requests on the same buffers" {
+    let s = build()?
+    for i in 0..200 {
+        let r = s.call(.Get, "/users/$i")
+        assert r.status == 200
+    }
+}
+
+test "routes lists every registered route" {
+    let s = build()?
+    let n: u64 = s.app.routes().len()
+    assert n > 8
+}
+
+priv fn cors_app() -> pressure.Shard<State> fails { pressure.BuildError } {
+    let e = pressure.Engine.new(State { hits: std.sync.Atomic.new(0u64), token: "" })
+    e.use(pressure.cors_any<State>())
+    e.use(pressure.request_id<State>())
+    e.get("/ping", ping)
+    pressure.Shard.new(e.build()?)
+}
+
+test "cors answers preflight before routing and tags normal responses" {
+    let s = cors_app()?
+    let pre = s.call(.Options, "/ping", "Origin: https://a.example\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: x-token\r\n")
+    assert pre.status == 204
+    assert pre.header("Access-Control-Allow-Headers") == .Some("x-token")
+    let r = s.call(.Get, "/ping", "Origin: https://a.example\r\nX-Request-Id: abc-123\r\n")
+    assert r.header("Access-Control-Allow-Origin") == .Some("*")
+    assert r.header("X-Request-Id") == .Some("abc-123")
+}
