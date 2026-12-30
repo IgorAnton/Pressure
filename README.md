@@ -231,3 +231,7 @@ examples/loadgen   a keep-alive load generator    loadgen <port> <path> <conns> 
 - Multi-core serving on Windows, which has no `SO_REUSEPORT` load balancing.
 - Effects on the multi-core runtime: `serve_io` runs one reactor. Static files and pure routes
   scale across cores with `run_worker`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
