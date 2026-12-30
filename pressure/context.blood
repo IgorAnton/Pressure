@@ -34,6 +34,9 @@ pub struct Ctx<S> {
     priv pending_then: fn(mut Ctx<S>, S, Result<str, str>),
     priv file: Option<FileSend> = .None,
     priv needs_io: bool = false,
+    priv subs: Vec<str> = [],
+    priv frames: Vec<http.SseFrame> = [],
+    priv pubs: Vec<(str, http.SseFrame)> = [],
 }
 
 /// Buffers a `Ctx` borrows for one request and hands back afterwards, so the next request can
@@ -76,6 +79,12 @@ pub struct Outcome {
     pub file: Option<FileSend>,
     /// Whether the handlers asked for effects only [[App.respond_io]] can carry out.
     pub needs_io: bool,
+    /// Topics [[Ctx.subscribe]] asked for (SSE routes).
+    pub subs: Vec<str>,
+    /// Events [[Ctx.sse_event]] sends to this client first.
+    pub frames: Vec<http.SseFrame>,
+    /// Events [[Ctx.publish]] sends to topics.
+    pub pubs: Vec<(str, http.SseFrame)>,
 }
 
 /// Builds the context for `req` that will run `chain[0..len]`. Takes the pooled buffers in
@@ -101,8 +110,8 @@ pub fn Ctx.open<S>(move req: http.Request, chain: [fn(mut Ctx<S>, S); 16], len: 
 /// Ends the request, returning the request, the response status and the buffers holding the
 /// response.
 pub fn Ctx.finish<S>(move c: Ctx<S>) -> Outcome {
-    let Ctx { req, status, content_type, headers, body, keys, full_path, errors, logs, file, needs_io, .. } = move c
-    Outcome { req, status, bufs: Buffers { body, headers, content_type, full_path, keys, errors, logs }, file, needs_io }
+    let Ctx { req, status, content_type, headers, body, keys, full_path, errors, logs, file, needs_io, subs, frames, pubs, .. } = move c
+    Outcome { req, status, bufs: Buffers { body, headers, content_type, full_path, keys, errors, logs }, file, needs_io, subs, frames, pubs }
 }
 
 // ---------------------------------------------------------------------------------------------

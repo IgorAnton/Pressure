@@ -209,13 +209,58 @@ database or disk (see `pressure/effects_tests.blood`). The pure runtimes (`run`,
 answer `500` for a route that asks for `send_file` or `perform`. `examples/site` is a complete
 notes app built this way.
 
+## Live updates (Server-Sent Events)
+
+```blood
+fn feed(mut c: pressure.Ctx<State>, _s: State) {
+    if c.query("token") != .Some("secret") { return c.abort_with_status(401) }
+    c.subscribe("news")                   // keep the stream open, on this topic
+    c.sse_event("hello", "welcome")       // sent to this client first
+}
+
+fn post(mut c: pressure.Ctx<State>, _s: State) {
+    c.publish("news", "item", c.body_text())   // every subscriber gets it
+    c.text(202, "queued")
+}
+
+e.sse("/feed", feed)
+e.post("/news", post)
+```
+
+An SSE route runs its middleware and handler once, when the client connects. They may check
+auth, run effects (`perform`), then `subscribe`. If they write a normal response instead, the
+client gets it and the stream never opens. Code outside handlers, such as an `Effects` layer
+or a timer, publishes with `pressure.publish(topic, event, data)`.
+
+Serve it from an `http.Exchange` layer with `pressure.serve_stream`, and provide a hub:
+
+```blood
+layer App.Ex: http.Exchange needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, pressure.Effects, http.SseHub } fails { pressure.BuildError } {
+    let a: pressure.App<State> = app()?
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { a.register(mut b)? }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        a.respond_exchange(meta, mut req)
+    }
+}
+
+// provide { std.sys.Host, pressure.Effects.None, http.SseHub.Memory(http.SseHubConfig {}), App.Ex } {
+//     pressure.serve_stream(pressure.Config { port: 8080 })?
+// }
+```
+
+Streams get a keep-alive comment every 15 seconds, and a client that disconnects is
+unsubscribed. `serve_stream` also serves everything `serve_io` does (static files, effects,
+plain routes), so an app with live updates needs only this one server. Provide
+`pressure.Effects.None` when you have no effects layer: Blood does not fill in service defaults
+for layers. `examples/site` pushes every new note to all open tabs this way.
+
 ## Layout
 
 ```
 pressure/          the library: engine, context, router glue, server, adapter, middleware, tests
 examples/hello     a small JSON + HTML app        blood build hello.main -o hello.exe
 examples/multicore one worker per CPU             blood build multicore.main -o multicore.exe
-examples/site      static files + effects (notes)   blood build site.main -o site.exe, run in examples/site
+examples/site      static files, effects, live SSE feed   blood build site.main -o site.exe, run in examples/site
 examples/bench     benchmarks + zero-allocation tests   blood bench examples/bench
 examples/loadgen   a keep-alive load generator    loadgen <port> <path> <conns> <reqs-per-conn>
 ```
@@ -226,10 +271,10 @@ examples/loadgen   a keep-alive load generator    loadgen <port> <path> <conns> 
 
 - Panic recovery. A Blood trap ends the process by design, so use recoverable failures in
   handlers instead of `v[i]` on untrusted input.
-- WebSockets, SSE and streaming bodies. `http` has all three, but Pressure doesn't expose them
-  yet.
+- WebSockets and streamed (chunked) response bodies. `http` has both, but Pressure doesn't
+  expose them yet.
 - Multi-core serving on Windows, which has no `SO_REUSEPORT` load balancing.
-- Effects on the multi-core runtime: `serve_io` runs one reactor. Static files and pure routes
+- Effects and SSE on the multi-core runtime: `serve_io` and `serve_stream` run one reactor.
   scale across cores with `run_worker`.
 
 ## License

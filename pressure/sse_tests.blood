@@ -1,0 +1,65 @@
+namespace pressure.sse_tests
+
+@derive(Copy)
+pub struct State {}
+
+priv fn feed(mut c: pressure.Ctx<State>, _s: State) {
+    if c.query("token") != .Some("ok") { return c.abort_with_status(401) }
+    c.subscribe("news")
+    c.sse_event("hello", "welcome")
+}
+
+priv fn post(mut c: pressure.Ctx<State>, _s: State) {
+    c.publish("news", "item", c.body_text())
+    c.text(202, "queued")
+}
+
+priv fn site() -> pressure.App<State> fails { pressure.BuildError } {
+    let e = pressure.Engine.new(State {})
+    e.use(pressure.secure_headers<State>())
+    e.sse("/feed", feed)
+    e.post("/news", post)
+    e.build()?
+}
+
+layer pressure.sse_tests.Ex: http.Exchange needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, pressure.Effects, http.SseHub } fails { pressure.BuildError } {
+    let a: pressure.App<State> = site()?
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { a.register(mut b)? }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        a.respond_exchange(meta, mut req)
+    }
+}
+
+layer pressure.sse_tests.Plain: http.App needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, pressure.Effects } fails { pressure.BuildError } {
+    let a: pressure.App<State> = site()?
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { a.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { a.respond_io(mut req) }
+}
+
+test "an SSE route streams once its handler subscribes" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, pressure.Effects.None, http.SseHub.Memory(http.SseHubConfig {}), pressure.sse_tests.Ex } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let ok = srv.get("/feed?token=ok")
+        assert ok.status == 200
+        assert ok.header("content-type") == .Some("text/event-stream")
+        assert ok.header("x-frame-options") == .Some("DENY")
+        let refused = srv.get("/feed")
+        assert refused.status == 401
+        let posted = srv.call(http.TestReq.post("/news").body_text("hi"))
+        assert posted.status == 202
+        // The single-shot TestServer keeps the subscription, so the hub has the client.
+        assert http.SseHub.subscriber_count("news") == 1
+        assert pressure.publish("news", "item", "x") == 1
+    }
+}
+
+test "SSE needs serve_stream" {
+    let s = pressure.Shard.new(site()?)
+    assert s.call(.Get, "/feed?token=ok").status == 500
+    assert s.call(.Post, "/news", "", "hi").status == 500
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, pressure.Effects.None, pressure.sse_tests.Plain } {
+        assert http.call(.Get, "/feed?token=ok").status == 500
+        assert http.call(.Post, "/news", "", "hi").status == 500
+        assert http.call(.Get, "/feed").status == 401
+    }
+}

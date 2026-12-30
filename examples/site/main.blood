@@ -21,7 +21,27 @@ priv fn add_note(mut c: pressure.Ctx<State>, _s: State) {
         return c.abort_with_json(400, "a note is 1 to 500 characters")
     }
     c.log("adding a note of ${note.text.len()} bytes")
-    c.perform("notes.add", note.text, reply_json)
+    c.perform("notes.add", note.text, added)
+}
+
+priv fn added(mut c: pressure.Ctx<State>, _s: State, r: Result<str, str>) {
+    if r is .Ok(json) { c.publish("notes", "notes", json) }
+    reply_json(mut c, _s, r)
+}
+
+/// The live feed: sends the current notes, then every change, to each open page.
+priv fn events(mut c: pressure.Ctx<State>, _s: State) {
+    c.perform("notes.list", "", subscribed)
+}
+
+priv fn subscribed(mut c: pressure.Ctx<State>, _s: State, r: Result<str, str>) {
+    match r {
+        .Ok(json) => {
+            c.subscribe("notes")
+            c.sse_event("notes", json)
+        },
+        .Err(msg) => c.text(500, msg),
+    }
 }
 
 priv fn reply_json(mut c: pressure.Ctx<State>, _s: State, r: Result<str, str>) {
@@ -40,6 +60,7 @@ pub fn app(public_dir: str) -> pressure.App<State> needs { std.sys.Fs } fails { 
     let api = e.group("/api")
     api.get("/notes", list_notes)
     api.post("/notes", add_note)
+    api.sse("/events", events)
     e.mount(move api)
     e.static_dir("/", public_dir)?
     e.build()?
@@ -74,18 +95,21 @@ priv fn read_notes(path: str) -> Vec<str> needs { std.sys.Fs } fails { pressure.
     [l.clone() for l in text.split("\n") if !l.is_empty()]
 }
 
-/// The `http.App` the server runs: it routes with the app and carries out its effects.
-layer site.Http: http.App needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, pressure.Effects } fails { pressure.BuildError, pressure.StaticError } {
+/// The `http.Exchange` the server runs: it routes with the app, carries out its effects and
+/// streams the live feed.
+layer site.Http: http.Exchange needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, pressure.Effects, http.SseHub } fails { pressure.BuildError, pressure.StaticError } {
     let a: pressure.App<State> = app("public")?
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { a.register(mut b)? }
-    fn handle(mut req: http.Request) -> http.Response { a.respond_io(mut req) }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        a.respond_exchange(meta, mut req)
+    }
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
     try {
-        provide { std.sys.Host, site.Notes, site.Http } {
+        provide { std.sys.Host, site.Notes, http.SseHub.Memory(http.SseHubConfig {}), site.Http } {
             std.sys.Stdio.eprintln("site listening on http://127.0.0.1:8080")
-            pressure.serve_io(pressure.Config { port: 8080 })?
+            pressure.serve_stream(pressure.Config { port: 8080 })?
         }
         0
     } catch {
@@ -100,20 +124,24 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
     }
 }
 
-test "the site serves files and stores notes" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+test "the site serves files, stores notes and opens the live feed" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("public/css")?
         std.sys.write_text("public/index.html", "<h1>notes</h1>")?
-        provide { site.Notes, site.Http } {
-            assert http.call(.Get, "/api/notes").body is .Text(t) && t == "[]" || http.call(.Get, "/api/notes").body is .Bytes(b) && b == std.bytes.of_str("[]")
-            let add = http.call(.Post, "/api/notes", "Content-Type: application/json\r\n", "{\"text\":\"buy milk\"}")
+        provide { site.Notes, http.SseHub.Memory(http.SseHubConfig {}), site.Http } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let page = srv.get("/")
+            assert page.status == 200 && (page.header("etag") ?? "").len() == 18
+            assert srv.get("/api/notes").body_text()? == "[]"
+            let json: str = "application/json"
+            let add = srv.call(http.TestReq.post("/api/notes").header("content-type", json).body_text("{\"text\":\"buy milk\"}"))
             assert add.status == 200
-            let bad = http.call(.Post, "/api/notes", "Content-Type: application/json\r\n", "{\"text\":\"\"}")
+            assert add.body_text()? == "[\"buy milk\"]"
+            let bad = srv.call(http.TestReq.post("/api/notes").header("content-type", json).body_text("{\"text\":\"\"}"))
             assert bad.status == 400
-        }
-        provide { site.Notes, site.Http } {
-            let page = http.call(.Get, "/")
-            assert page.status == 200 && (page.header("ETag") ?? "").len() == 18
+            let feed = srv.get("/api/events")
+            assert feed.status == 200
+            assert feed.header("content-type") == .Some("text/event-stream")
         }
         let saved: std.bytes.Bytes = std.sys.Fs.read_regular_bounded("notes.txt", 1024)?
         assert std.bytes.to_str(saved.view_of())? == "buy milk"

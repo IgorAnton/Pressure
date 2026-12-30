@@ -81,22 +81,23 @@ pub fn Ctx.perform<S>(mut c: Ctx<S>, op: str, input: str, then: fn(mut Ctx<S>, S
     c.aborted = true
 }
 
-
-/// Like [[App.respond]], and carries out the request's effects: runs `perform` operations through
-/// [[Effects]] and their continuations, sends a file asked for with `send_file`, and writes log
-/// lines (plus an access-log line when `Options.access_log` is on) to stderr.
-pub fn App.respond_io<S>(app: App<S>, mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Effects } {
-    let started: u64 = std.sys.Clock.now()
-    let file_hit: Option<http.Response> = app.static_response(req)
-    if file_hit is .Some(r) {
-        if app.options.access_log {
-            let p: str = std.bytes.to_str(req.path()) ?? ""
-            std.sys.Stdio.eprintln("${method_name(req.head.method)} $p ${r.status} ${(std.sys.Clock.now() - started) / 1_000}us")
-        }
-        return r
+/// Serves the `http.App` layer in scope (one that answers with [[App.respond_io]]) until Ctrl-C or
+/// SIGTERM, then drains for `config.drain_ms`. The effectful counterpart of [[run]].
+pub fn serve_io(config: Config) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    let listener: std.os.Fd = http.listen_on(config.addr, config.port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals: std.sys.SignalWatcher = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let options: http.ServeOptions = http.ServeOptions {
+        addr: config.addr,
+        config: config.limits,
+        max_conns: config.max_conns,
+        drain_ms: config.drain_ms,
     }
-    let method: http.Method = req.head.method
-    let path: str = std.bytes.to_str(req.path()) ?? ""
+    http.serve_on_signals(listener, signals, options, { _now => .Continue })?
+}
+/// Runs `req` through its chain and every `perform` it asks for, and returns the outcome.
+pub fn App.run_effects<S>(app: App<S>, mut req: http.Request) -> Outcome needs { Effects } {
     let c: Ctx<S> = app.open_ctx(mut req)
     c.next(app.state)
     for _ in 0..MAX_EFFECT_ROUNDS {
@@ -114,39 +115,59 @@ pub fn App.respond_io<S>(app: App<S>, mut req: http.Request) -> http.Response ne
         c.has_pending = false
         c.text(500, "too many chained effects")
     }
-    let out: Outcome = c.finish()
-    let Outcome { req: done, status, bufs: used, file, .. } = move out
-    let logs: Vec<str> = std.mem.take(mut used.logs)
-    let resp: http.Response = match move file {
-        .Some(FileSend { root, path: rel }) => {
-            let r: http.Response = http.serve_file(std.path.OsPath.from_str(root), rel, done)
-            let extra: str = used.headers.clone()
-            if !extra.is_empty() { r.headers.push(extra) }
-            r
-        },
-        .None => app.response_from(status, used),
-    }
-    req = move done
+    c.finish()
+}
+
+/// Writes `logs`, then the access-log line when `Options.access_log` is on.
+pub fn App.log_request<S>(app: App<S>, method: http.Method, path: str, status: u16, started: u64, logs: [str]) needs { std.sys.Stdio, std.sys.Clock } {
     for line in logs { std.sys.Stdio.eprintln(line) }
     if app.options.access_log {
         let us: u64 = (std.sys.Clock.now() - started) / 1_000
-        std.sys.Stdio.eprintln("${method_name(method)} $path ${resp.status} ${us}us")
+        std.sys.Stdio.eprintln("${method_name(method)} $path $status ${us}us")
     }
-    resp
 }
 
-/// Serves the `http.App` layer in scope (one that answers with [[App.respond_io]]) until Ctrl-C or
-/// SIGTERM, then drains for `config.drain_ms`. The effectful counterpart of [[run]].
-pub fn serve_io(config: Config) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
-    let listener: std.os.Fd = http.listen_on(config.addr, config.port)?
-    defer { std.sys.Net.close(move listener) ?? () }
-    let signals: std.sys.SignalWatcher = std.sys.Signals.open([.Int, .Term])?
-    defer signals.close() ?? ()
-    let options: http.ServeOptions = http.ServeOptions {
-        addr: config.addr,
-        config: config.limits,
-        max_conns: config.max_conns,
-        drain_ms: config.drain_ms,
+/// Like [[App.respond]], and carries out the request's effects: runs `perform` operations through
+/// [[Effects]] and their continuations, sends a file asked for with `send_file`, and writes log
+/// lines (plus an access-log line when `Options.access_log` is on) to stderr. Routes that
+/// subscribe or publish (SSE) get `500` here: serve those with [[App.respond_exchange]].
+pub fn App.respond_io<S>(app: App<S>, mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Effects } {
+    let parts: (http.Response, Vec<(str, http.SseFrame)>) = app.respond_parts(mut req)
+    if !parts.1.is_empty() { return http.Response.text(500, "500 this route publishes events: serve it with pressure.serve_stream") }
+    parts.0
+}
+
+/// [[App.respond_io]] without the SSE check: the response, plus the events its handlers asked
+/// [[Ctx.publish]] to send. [[App.respond_exchange]] publishes them.
+pub fn App.respond_parts<S>(app: App<S>, mut req: http.Request) -> (http.Response, Vec<(str, http.SseFrame)>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Effects } {
+    let started: u64 = std.sys.Clock.now()
+    let method: http.Method = req.head.method
+    let path: str = std.bytes.to_str(req.path()) ?? ""
+    if app.static_response(req) is .Some(r) {
+        app.log_request(method, path, r.status, started, [])
+        return (r, [])
     }
-    http.serve_on_signals(listener, signals, options, { _now => .Continue })?
+    let out: Outcome = app.run_effects(mut req)
+    let Outcome { req: done, status, bufs: used, file, subs, pubs, .. } = move out
+    let logs: Vec<str> = std.mem.take(mut used.logs)
+    let resp: http.Response = if !subs.is_empty() {
+        req = move done
+        http.Response.text(500, "500 this SSE route needs pressure.serve_stream")
+    } else {
+        match move file {
+            .Some(FileSend { root, path: rel }) => {
+                let r: http.Response = http.serve_file(std.path.OsPath.from_str(root), rel, done)
+                let extra: str = used.headers.clone()
+                if !extra.is_empty() { r.headers.push(extra) }
+                req = move done
+                r
+            },
+            .None => {
+                req = move done
+                app.response_from(status, used)
+            },
+        }
+    }
+    app.log_request(method, path, resp.status, started, logs)
+    (resp, pubs)
 }

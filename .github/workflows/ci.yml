@@ -76,3 +76,18 @@ jobs:
           ./loadgen 8080 /plaintext 16 2000
           kill -INT "$pid"
           wait "$pid"
+
+      - name: Live feed smoke test
+        working-directory: examples/site
+        run: |
+          set -euo pipefail
+          ../../site & pid=$!
+          for i in $(seq 1 50); do curl -fs http://127.0.0.1:8080/ >/dev/null && break; sleep 0.1; done
+          (curl -s -N --max-time 3 http://127.0.0.1:8080/api/events > feed.txt || true) &
+          sleep 0.5
+          curl -fs -X POST -H "Content-Type: application/json" -d '{"text":"from ci"}' http://127.0.0.1:8080/api/notes
+          sleep 3
+          cat feed.txt
+          grep -q 'data: \["from ci"\]' feed.txt
+          kill -INT "$pid"
+          wait "$pid"

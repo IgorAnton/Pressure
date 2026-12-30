@@ -1,0 +1,129 @@
+/// Server-Sent Events. An SSE route ([[Engine.sse]]) runs its handlers once per client: they
+/// may check auth and then [[Ctx.subscribe]] to topics. Any route can [[Ctx.publish]] an event
+/// to a topic, and every client subscribed to it receives the event. [[serve_stream]] serves
+/// them through an `http.Exchange` layer that answers with [[App.respond_exchange]], with an
+/// `http.SseHub` provided:
+///
+/// ```blood
+/// layer Chat.Ex: http.Exchange needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, pressure.Effects, http.SseHub } fails { pressure.BuildError } {
+///     let a: pressure.App<State> = app()?
+///     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { a.register(mut b)? }
+///     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+///         a.respond_exchange(meta, mut req)
+///     }
+/// }
+///
+/// // provide { std.sys.Host, http.SseHub.Memory(http.SseHubConfig {}), Chat.Ex } {
+/// //     pressure.serve_stream(pressure.Config { port: 8080 })?
+/// // }
+/// ```
+namespace pressure
+
+/// Keeps this SSE request open and subscribes it to `topic`. Call it once per topic.
+pub fn Ctx.subscribe<S>(mut c: Ctx<S>, topic: str) {
+    c.subs.push(topic.clone())
+    c.needs_io = true
+}
+
+/// Sends an event to this SSE client only, right after it subscribes (a welcome message, or
+/// the current state).
+pub fn Ctx.sse_event<S>(mut c: Ctx<S>, event: str, data: str) {
+    c.frames.push(http.SseFrame { event: event.clone(), id: "", data: data.clone() })
+}
+
+/// Sends an event to every client subscribed to `topic`, after the response is ready. Works
+/// from any route served by [[App.respond_io]] or [[App.respond_exchange]].
+pub fn Ctx.publish<S>(mut c: Ctx<S>, topic: str, event: str, data: str) {
+    c.pubs.push((topic.clone(), http.SseFrame { event: event.clone(), id: "", data: data.clone() }))
+    c.needs_io = true
+}
+
+/// Sends an event to every client subscribed to `topic`, from code that has the hub, such as an
+/// [[Effects]] layer or a timer. Returns how many clients accepted it.
+pub fn publish(topic: str, event: str, data: str) -> u64 needs { http.SseHub } {
+    http.SseHub.publish(topic, http.SseFrame { event: event.clone(), id: "", data: data.clone() })
+}
+
+/// Like [[App.respond_io]], for an `http.Exchange` layer: SSE routes become live streams when
+/// their handlers subscribe, and every other route is answered as a normal reply.
+pub fn App.respond_exchange<S>(app: App<S>, meta: http.RequestMeta, mut req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Effects, http.SseHub } {
+    let is_stream: bool = req.match_status == 200u16 && req.route_id.to_u64() < app.streams.len() && app.streams[req.route_id.to_u64()]
+    if !is_stream {
+        let parts: (http.Response, Vec<(str, http.SseFrame)>) = app.respond_parts(mut req)
+        for p in parts.1 { let _ = http.SseHub.publish(p.0, p.1) }
+        return .Reply(parts.0)
+    }
+    let started: u64 = std.sys.Clock.now()
+    let out: Outcome = app.run_effects(mut req)
+    let Outcome { req: done, status, bufs: used, subs, frames, pubs, .. } = move out
+    let logs: Vec<str> = std.mem.take(mut used.logs)
+    let path: str = std.bytes.to_str(done.path()) ?? ""
+    req = move done
+    for p in pubs { let _ = http.SseHub.publish(p.0, p.1) }
+    if status != 200u16 || subs.is_empty() {
+        let resp: http.Response = app.response_from(status, move used)
+        app.log_request(.Get, path, resp.status, started, logs)
+        return .Reply(resp)
+    }
+
+    for t in subs {
+        if !http.SseHub.subscribe(meta.conn_id, t) {
+            return .Reply(http.Response.text(503, "503 too many subscriptions"))
+        }
+    }
+    for f in frames { let _ = http.SseHub.push_to(meta.conn_id, f) }
+    app.log_request(.Get, path, 200u16, started, logs)
+    let head: http.ResponseHead = http.ResponseHead.sse()
+    for line in used.headers.split("\r\n") {
+        let at: u64 = line.find(": ") ?? continue
+        let name: str = line[..at].clone()
+        let value: str = line[at + 2..].clone()
+        set_stream_header(mut head, name, value)
+    }
+    if !app.options.server_header.is_empty() { set_stream_header(mut head, "Server", app.options.server_header) }
+    .Sse { head, config: http.SseConfig { heartbeat_ms: 15_000 }, flight: http.FlightId.new(meta.request_id) }
+}
+
+
+/// Serves the `http.Exchange` layer in scope (one that answers with [[App.respond_exchange]])
+/// until Ctrl-C or SIGTERM, then drains for `config.drain_ms`. Live SSE streams get a keep-alive
+/// comment every 15 seconds.
+///
+/// Runs its own poll loop over `http`'s public exchange dispatch, which also works on Linux,
+/// where `http.serve_exchange_on` does not build in Blood 0.0.28.
+pub fn serve_stream(config: Config) needs { http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    let router: http.Router = http.compile_exchange()?
+    let listener: std.os.Fd = http.listen_on(config.addr, config.port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    std.sys.Net.set_nonblocking(listener, true)?
+    let signals: std.sys.SignalWatcher = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let raw: i32 = listener.borrow().raw_fd()
+    let sockets: http.SocketTransport = http.SocketTransport { listener: raw }
+    let max_conns: u64 = if config.max_conns == 0 { DEFAULT_MAX_CONNS } else { config.max_conns }
+    let session: http.ExchangeSession = http.ExchangeSession.new()
+    defer session.close()
+    let reactor: http.Reactor = http.Reactor.open(config.limits, raw, max_conns)?
+    let rid: u64 = reactor.id()
+    defer http.SseHub.release_reactor(rid)
+    defer reactor.close_sockets(sockets)
+    let date: http.DateCache = http.DateCache.new()
+    provide { http.WorkerLane.None, http.PipeLane.None } {
+        while !reactor.is_drained() && !std.tasks.scope_cancelled() {
+            let before_ms: u64 = std.sys.Clock.now() / 1_000_000
+            reactor.wait_until(before_ms, .Some(TURN_CAP_MS))?
+            let now: http.Now = date.now()
+            reactor.dispatch_exchange_sockets(sockets, router, session, now)?
+            http.flush_sse_hub_sockets(mut reactor, sockets, now.ms)
+            if !reactor.is_draining() && std.sys.Signals.wait(signals, .Some(0u64))? is .Some(_) {
+                reactor.begin_drain_sockets(sockets, now.ms, config.drain_ms)
+            }
+        }
+    }
+}
+
+priv fn set_stream_header(mut head: http.ResponseHead, name: str, value: str) needs { std.sys.Stdio } {
+    let _ = head.headers.set(name, value) catch {
+        err => std.sys.Stdio.eprintln("pressure: dropped header $name on an SSE stream: ${err}"),
+    }
+}

@@ -11,6 +11,8 @@ pub struct RouteDef<S> {
     pub any: bool = false,
     pub path: str,
     pub handlers: Vec<fn(mut Ctx<S>, S)>,
+    /// A Server-Sent Events route, registered with [[Engine.sse]].
+    pub stream: bool = false,
 }
 
 /// A set of routes sharing a path prefix and middleware. Make one with
@@ -203,6 +205,7 @@ pub struct App<S> {
     /// Router id -> index into `chains`.
     priv ids: Vec<u32>,
     priv defs: Vec<(http.Method, str)>,
+    priv streams: Vec<bool>,
     priv not_found: Chain<S>,
     priv not_allowed: Chain<S>,
     priv statics: StaticTable,
@@ -260,6 +263,7 @@ pub fn Engine.build<S>(move e: Engine<S>) -> App<S> fails { BuildError } {
     let chains: Vec<Chain<S>> = []
     let ids: Vec<u32> = []
     let table: Vec<(http.Method, str)> = []
+    let streams: Vec<bool> = []
     for d in defs {
         if d.handlers.is_empty() { fail BuildError.NoHandler { path: d.path.clone() } }
         let last: fn(mut Ctx<S>, S) = d.handlers[d.handlers.len() - 1]
@@ -275,6 +279,7 @@ pub fn Engine.build<S>(move e: Engine<S>) -> App<S> fails { BuildError } {
                 }
                 ids.push(chain_idx)
                 table.push((m, d.path.clone()))
+                streams.push(false)
             }
         } else {
             let id: u32 = ids.len().to_u32()
@@ -283,6 +288,7 @@ pub fn Engine.build<S>(move e: Engine<S>) -> App<S> fails { BuildError } {
             }
             ids.push(chain_idx)
             table.push((d.method, d.path.clone()))
+            streams.push(d.stream)
         }
     }
     let router: http.Router = b.compile() catch {
@@ -298,10 +304,24 @@ pub fn Engine.build<S>(move e: Engine<S>) -> App<S> fails { BuildError } {
     } else {
         make_chain<S>(global, no_method, "", na)?
     }
-    App<S> { state, options, router, chains, ids, defs: table, not_found, not_allowed, statics }
+    App<S> { state, options, router, chains, ids, defs: table, streams, not_found, not_allowed, statics }
 }
 
 /// Every registered route as `(method, path)`, in registration order.
 pub fn App.routes<S>(app: App<S>) -> [(http.Method, str)] from { app } {
     app.defs.view_of()
 }
+
+/// Registers `h` as a Server-Sent Events endpoint for `GET` requests to `path` under the group's
+/// prefix. `h` (and the group's middleware) run once when a client connects: call
+/// [[Ctx.subscribe]] to keep the stream open, or write a normal response (such as `401`) to
+/// refuse it. Needs [[serve_stream]].
+pub fn Group.sse<S>(mut g: Group<S>, path: str, h: fn(mut Ctx<S>, S)) {
+    let hs: Vec<fn(mut Ctx<S>, S)> = []
+    for m in g.middleware { hs.push(m) }
+    hs.push(h)
+    g.routes.push(RouteDef<S> { method: .Get, path: join_paths(g.prefix, path), handlers: hs, stream: true })
+}
+
+/// Registers `h` as a Server-Sent Events endpoint for `GET` requests to `path`; see [[Group.sse]].
+pub fn Engine.sse<S>(mut e: Engine<S>, path: str, h: fn(mut Ctx<S>, S)) { e.root.sse(path, h) }
