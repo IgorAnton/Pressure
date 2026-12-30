@@ -1,5 +1,7 @@
 # Pressure
 
+[![ci](https://github.com/IgorAnton/Pressure/actions/workflows/ci.yml/badge.svg)](https://github.com/IgorAnton/Pressure/actions/workflows/ci.yml)
+
 A fast, memory-efficient web framework for [Blood](https://blood-lang.org): routes, groups,
 middleware and a reactor-based runtime.
 
@@ -28,6 +30,40 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 
 > Pressure is v0.1 on a pre-alpha language: Blood itself has no backward compatibility before
 > 1.0, and its TLS/crypto is unaudited. Don't put it in front of untrusted traffic yet.
+
+## Install
+
+Pressure needs Blood 0.0.28 and Clang 16 or newer. In your package:
+
+```sh
+blood pkg add github:IgorAnton/Pressure@v0.1.0 --path pressure
+```
+
+Blood asks you to approve what Pressure's `http` dependency may touch. Add these grants to
+your `package.blood` (or `workspace.blood`), then run `blood pkg lock`:
+
+```blood
+Package {
+    name: "app"
+    deps: [
+        Dep {
+            name: "pressure"
+            source: .Git { url: "https://github.com/IgorAnton/Pressure", tag: "v0.1.0", path: "pressure" }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+    ]
+    grants: [
+        Grant { via: ["pressure", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["pressure", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["pressure", "http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["pressure", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}
+
+```
+
+To use `http` types yourself (for example an `http.App` layer for [effects](#effects)), also
+add `Dep { name: "http", source: .Blood, caps: [...] }` with the same caps.
 
 ## Why it is fast
 

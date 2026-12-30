@@ -1,0 +1,78 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            asset: linux-x86_64
+          - os: macos-15
+            asset: macos-arm64
+    runs-on: ${{ matrix.os }}
+    env:
+      BLOOD_VERSION: "0.0.28"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-18 lld-18
+          sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+
+      - name: Install Blood
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-${{ matrix.asset }}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          cd "$RUNNER_TEMP"
+          curl -fsSL "$base/$archive" -o "$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o SHA256SUMS.txt
+          grep "  $archive\$" SHA256SUMS.txt | shasum -a 256 -c -
+          mkdir blood && tar -xzf "$archive" -C blood
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Cache Blood packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/blood
+            ~/Library/Caches/blood
+          key: blood-${{ matrix.asset }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+
+      - run: blood --version
+      - run: blood pkg lock --frozen
+      - run: blood test
+      - name: Lint
+        run: |
+          blood lint | tee lint.txt
+          grep -q "0 lint findings" lint.txt
+      - name: Build the examples
+        run: |
+          blood build hello.main -o hello
+          blood build multicore.main -o multicore
+          blood build site.main -o site
+          blood build loadgen.main -o loadgen
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          ./hello & pid=$!
+          for i in $(seq 1 50); do curl -fs http://127.0.0.1:8080/plaintext >/dev/null && break; sleep 0.1; done
+          test "$(curl -fs http://127.0.0.1:8080/plaintext)" = "Hello, World!"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/nope)" = "404"
+          ./loadgen 8080 /plaintext 16 2000
+          kill -INT "$pid"
+          wait "$pid"

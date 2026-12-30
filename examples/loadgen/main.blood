@@ -65,6 +65,8 @@ pub fn main() -> u8 needs { std.sys.Env } {
         let total: u64 = done.load(.Acquire)
         let rps: u64 = if elapsed_ns > 0 { total * 1_000_000_000 / elapsed_ns } else { 0 }
         std.sys.Stdio.eprintln("$total ok responses, ${failed.load(.Acquire)} failed connections, ${elapsed_ns / 1_000_000} ms, $rps req/s")
+        let want: u64 = conns * per
+        if failed.load(.Acquire) > 0 || total < want { return 1 }
     }
     0
 }
