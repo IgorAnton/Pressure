@@ -248,8 +248,7 @@ priv struct WsConn {
     rx: std.bytes.Bytes,
     tx: std.bytes.Bytes,
     tx_at: u64 = 0,
-    frag: std.bytes.Bytes,
-    frag_op: u8 = 0u8,
+    frames: WsFrames,
     open: bool = true,
     writing: bool = false,
     closing: bool = false,
@@ -286,7 +285,7 @@ pub fn WsSockets.adopt(mut w: WsSockets, router: http.Router) needs { WsInbox, h
             target: a.target.clone(),
             rx: std.bytes.Bytes.new(),
             tx: std.bytes.Bytes.new(),
-            frag: std.bytes.Bytes.new(),
+            frames: WsFrames { partial: std.bytes.Bytes.new() },
         }
         c.rx.push_bytes(a.buffered)
         if slot == w.conns.len() { w.conns.push(move c) } else { w.conns[slot] = move c }
@@ -368,52 +367,28 @@ priv fn WsSockets.read(mut w: WsSockets, slot: u64) -> bool needs { std.sys.Net,
 priv fn WsSockets.process(mut w: WsSockets, slot: u64, router: http.Router) needs { http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock} {
     loop {
         if !w.conns[slot].open || w.conns[slot].closing { return }
-        let decoded: http.WsDecoded = http.ws_decode_frame(w.conns[slot].rx.view_of(), WS_MAX_MESSAGE)
-        match move decoded {
+        let step: WsStep = ws_next(mut w.conns[slot].frames, w.conns[slot].rx.view_of(), WS_MAX_MESSAGE)
+        match move step {
             .Incomplete => return,
-            .TooLarge { .. } => return w.fail(slot, 1009u16),
-            .Malformed => return w.fail(slot, 1002u16),
-            .Frame { frame, consumed } => {
+            .Fail { code } => return w.fail(slot, code),
+            .Message { payload, consumed } => {
                 w.conns[slot].rx.consume(consumed)
-                if !frame.masked { return w.fail(slot, 1002u16) }
-                match frame.opcode {
-                    0x1u8 | 0x2u8 => {
-                        if w.conns[slot].frag_op != 0u8 { return w.fail(slot, 1002u16) }
-                        if frame.fin {
-                            w.dispatch(slot, frame.payload, router)
-                        } else {
-                            w.conns[slot].frag_op = frame.opcode
-                            w.conns[slot].frag.push_bytes(frame.payload)
-                        }
-                    },
-                    0x0u8 => {
-                        if w.conns[slot].frag_op == 0u8 { return w.fail(slot, 1002u16) }
-                        w.conns[slot].frag.push_bytes(frame.payload)
-                        if w.conns[slot].frag.len() > WS_MAX_MESSAGE { return w.fail(slot, 1009u16) }
-                        if frame.fin {
-                            let whole: Vec<u8> = w.conns[slot].frag.view_of().to_vec()
-                            w.conns[slot].frag.clear()
-                            w.conns[slot].frag_op = 0u8
-                            w.dispatch(slot, whole, router)
-                        }
-                    },
-                    0x8u8 => {
-                        let code: u16 = if frame.payload.len() >= 2 { (frame.payload[0].to_u16() << 8) | frame.payload[1].to_u16() } else { 1000u16 }
-                        let reply: u16 = if code == 1005u16 || code == 1006u16 || code == 1015u16 || code < 1000u16 { 1000u16 } else { code }
-                        w.queue_raw(slot, close_frame(reply))
-                        w.conns[slot].closing = true
-                        w.finish_close(slot)
-                        return
-                    },
-                    0x9u8 => {
-                        let pong: std.bytes.Bytes = std.bytes.Bytes.new()
-                        http.ws_encode_frame_into(mut pong, true, 0xAu8, frame.payload, .None)
-                        w.queue_raw(slot, pong)
-                    },
-                    0xAu8 => (),
-                    _ => return w.fail(slot, 1002u16),
-                }
+                w.dispatch(slot, payload, router)
             },
+            .Pong { payload, consumed } => {
+                w.conns[slot].rx.consume(consumed)
+                let pong: std.bytes.Bytes = std.bytes.Bytes.new()
+                http.ws_encode_frame_into(mut pong, true, 0xAu8, payload, .None)
+                w.queue_raw(slot, pong)
+            },
+            .Close { code, consumed } => {
+                w.conns[slot].rx.consume(consumed)
+                w.queue_raw(slot, close_frame(code))
+                w.conns[slot].closing = true
+                w.finish_close(slot)
+                return
+            },
+            .Skip { consumed } => w.conns[slot].rx.consume(consumed),
         }
     }
 }
@@ -527,7 +502,7 @@ priv fn WsSockets.drop_conn(mut w: WsSockets, slot: u64) needs { std.sys.Net, st
     let _ = w.by_conn.remove(w.conns[slot].conn.raw())
     w.conns[slot].rx = std.bytes.Bytes.new()
     w.conns[slot].tx = std.bytes.Bytes.new()
-    w.conns[slot].frag = std.bytes.Bytes.new()
+    w.conns[slot].frames = WsFrames { partial: std.bytes.Bytes.new() }
     w.free.push(slot)
     w.live -= 1
 }
@@ -559,7 +534,18 @@ priv fn sock_send(fd: i32, tx: std.bytes.Bytes, at: u64) -> Result<u64, std.sys.
 
 /// Builds the internal `CONNECT` request for `target` with `payload` as its body (and, when
 /// `header` is not empty, the header `header: value`), unrouted. `None` if it does not parse.
+/// Whether `s` has no spaces, control bytes or DEL, so it cannot end a request line or header.
+priv fn wire_safe(s: str) -> bool {
+    for ch in s.chars() {
+        if ch <= ' ' || ch == '\x7f' { return false }
+    }
+    true
+}
+
 priv fn internal_wire(target: str, header: str, value: str, payload: [u8]) -> Option<http.Request> {
+    // The target and value go into a request line and a header: refuse anything that could end
+    // them early and add headers of its own. http's parser already refuses such client targets.
+    if !wire_safe(target) || !wire_safe(value) { return .None }
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(target.len() + header.len() + value.len() + payload.len() + 64)
     rx.push_str("POST ")
     rx.push_str(target)

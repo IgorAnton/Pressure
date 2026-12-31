@@ -1,0 +1,98 @@
+/// The WebSocket frame rules (RFC 6455), apart from any socket: [[ws_next]] turns the bytes a
+/// client sent into the next thing to do, so the rules can be tested on any input.
+namespace pressure
+
+/// A message being reassembled from fragments.
+pub struct WsFrames {
+    /// The fragments so far.
+    pub partial: std.bytes.Bytes,
+    /// The first fragment's opcode (`1` text, `2` binary), or `0` between messages.
+    pub opcode: u8 = 0u8,
+}
+
+/// What the next bytes from a client ask for.
+pub enum WsStep {
+    /// Not a whole frame yet.
+    Incomplete,
+    /// A whole message (text already checked to be UTF-8).
+    Message { payload: Vec<u8>, consumed: u64 },
+    /// A ping: answer with a pong carrying `payload`.
+    Pong { payload: Vec<u8>, consumed: u64 },
+    /// The client closes: answer with a close frame of `code`, then close.
+    Close { code: u16, consumed: u64 },
+    /// A frame that needs nothing (a pong, or a fragment that is not the last).
+    Skip { consumed: u64 },
+    /// A protocol violation: close with `code` (`1002` protocol, `1007` bad text, `1009` too big).
+    Fail { code: u16 },
+}
+
+/// Reads the next frame from `rx`, updating the message being reassembled in `frames`.
+/// Messages over `max` bytes fail with `1009`.
+pub fn ws_next(mut frames: WsFrames, rx: [u8], max: u64) -> WsStep {
+    let decoded: http.WsDecoded = http.ws_decode_frame(rx, max)
+    match move decoded {
+        .Incomplete => .Incomplete,
+        .TooLarge { .. } => .Fail { code: 1009u16 },
+        .Malformed => .Fail { code: 1002u16 },
+        .Frame { frame, consumed } => {
+            // Clients must mask every frame.
+            if !frame.masked { return .Fail { code: 1002u16 } }
+            let op: u8 = frame.opcode
+            if op >= 0x8u8 {
+                // Control frames: never fragmented, at most 125 bytes.
+                if !frame.fin || frame.payload.len() > 125 { return .Fail { code: 1002u16 } }
+            }
+            match op {
+                0x1u8 | 0x2u8 => {
+                    if frames.opcode != 0u8 { return .Fail { code: 1002u16 } }
+                    if frame.fin { return finish_message(op, frame.payload, consumed) }
+                    frames.opcode = op
+                    frames.partial.clear()
+                    frames.partial.push_bytes(frame.payload)
+                    .Skip { consumed }
+                },
+                0x0u8 => {
+                    if frames.opcode == 0u8 { return .Fail { code: 1002u16 } }
+                    if frames.partial.len() + frame.payload.len() > max { return .Fail { code: 1009u16 } }
+                    frames.partial.push_bytes(frame.payload)
+                    if !frame.fin { return .Skip { consumed } }
+                    let whole: Vec<u8> = frames.partial.view_of().to_vec()
+                    let first: u8 = frames.opcode
+                    frames.partial.clear()
+                    frames.opcode = 0u8
+                    finish_message(first, whole, consumed)
+                },
+                0x8u8 => close_reply(frame.payload, consumed),
+                0x9u8 => .Pong { payload: frame.payload.clone(), consumed },
+                0xAu8 => .Skip { consumed },
+                _ => .Fail { code: 1002u16 },
+            }
+        },
+    }
+}
+
+priv fn finish_message(op: u8, payload: [u8], consumed: u64) -> WsStep {
+    if op == 0x1u8 && !utf8(payload) { return .Fail { code: 1007u16 } }
+    .Message { payload: payload.to_vec(), consumed }
+}
+
+/// The answer to a client's close frame: its code echoed back, `1000` when it sent none, and
+/// `1002` for a 1-byte payload, a code clients may not send, or a reason that is not UTF-8.
+priv fn close_reply(payload: [u8], consumed: u64) -> WsStep {
+    if payload.len() == 0 { return .Close { code: 1000u16, consumed } }
+    if payload.len() == 1 { return .Fail { code: 1002u16 } }
+    let code: u16 = (payload[0].to_u16() << 8) | payload[1].to_u16()
+    if !valid_close_code(code) { return .Fail { code: 1002u16 } }
+    if !utf8(payload[2..]) { return .Fail { code: 1007u16 } }
+    .Close { code, consumed }
+}
+
+/// Close codes a peer may send: 1000–1003, 1007–1011, 1012–1014, and 3000–4999.
+pub fn valid_close_code(code: u16) -> bool {
+    (code >= 1000u16 && code <= 1003u16) || (code >= 1007u16 && code <= 1014u16) || (code >= 3000u16 && code <= 4999u16)
+}
+
+priv fn utf8(bytes: [u8]) -> bool {
+    let checked: Result<str, std.Malformed> = try std.bytes.to_str(bytes)
+    checked is .Ok(_)
+}

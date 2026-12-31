@@ -1,0 +1,425 @@
+/// Property tests on random input for the code that reads what clients send: WebSocket frames,
+/// raw HTTP requests through a whole app, the internal requests behind WebSocket messages and
+/// stream steps, and the events processes forward to each other. Blood checks every index and
+/// all arithmetic, so a property passing over many random inputs also means none of them
+/// trapped. `verify` shrinks any failure to a small input and prints a replay token.
+namespace pressure
+
+priv const MAX: u64 = 4096
+
+// ---------------------------------------------------------------------------------------------
+// WebSocket frames.
+
+/// Runs `ws_next` over `rx` until it needs more bytes or fails, checking each step.
+priv fn ws_run(rx: [u8], mut rt: verify.ReachTracker) -> bool {
+    let frames: WsFrames = WsFrames { partial: std.bytes.Bytes.new() }
+    let at: u64 = 0
+    for _ in 0..256 {
+        let step: WsStep = ws_next(mut frames, rx[at..], MAX)
+        let consumed: u64 = match step {
+            .Incomplete => return true,
+            .Fail { code } => {
+                rt.sometimes("a frame failed", true)
+                return code == 1002u16 || code == 1007u16 || code == 1009u16
+            },
+            .Message { payload, consumed } => {
+                rt.sometimes("a message came through", true)
+                if payload.len() > MAX { return false }
+                consumed
+            },
+            .Pong { payload, consumed } => {
+                if payload.len() > 125 { return false }
+                consumed
+            },
+            .Close { code, consumed } => {
+                rt.sometimes("a close came through", true)
+                if !valid_close_code(code) { return false }
+                consumed
+            },
+            .Skip { consumed } => consumed,
+        }
+        if consumed == 0 || at + consumed > rx.len() { return false }
+        at += consumed
+        if frames.partial.len() > MAX { return false }
+    }
+    true
+}
+
+/// One trial of "random bytes never break".
+priv fn frames_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> bool {
+    let rx: Vec<u8> = if t.bool() { t.bytes(300) } else { random_frames(mut t) }
+    ws_run(rx, mut rt)
+}
+
+test "random bytes never break the WebSocket frame rules" {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "a frame failed")
+    rt.expect(.Sometimes, "a message came through")
+    rt.expect(.Sometimes, "a close came through")
+    verify.property(seed: 6455, trials: 3000) { mut t => frames_trial(mut t, mut rt) }
+    rt.assert_all()
+}
+
+/// A few well-formed frames with random opcodes, flags and payloads (close frames often
+/// carrying a code), sometimes with one byte flipped or the end cut off.
+priv fn random_frames(mut t: std.Tape) -> Vec<u8> {
+    let opcodes: [u8; 8] = [0x0u8, 0x1u8, 0x2u8, 0x8u8, 0x9u8, 0xAu8, 0x3u8, 0xFu8]
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..(t.pick(4) + 1) {
+        let op: u8 = opcodes[t.pick(8)]
+        let payload: Vec<u8> = if op == 0x8u8 && t.pick(4) != 0 {
+            let code: u16 = [1000u16, 1001u16, 1005u16, 1011u16, 3000u16, 4999u16, 999u16, 5000u16][t.pick(8)]
+            let p: Vec<u8> = [(code >> 8).to_u8(), (code & 0xFFu16).to_u8()]
+            for b in std.bytes.of_str(t.utf8(20)) { p.push(b) }
+            p
+        } else if op == 0x1u8 {
+            std.bytes.of_str(t.utf8(150))
+        } else {
+            t.bytes(150)
+        }
+        let mask: Option<[u8; 4]> = if t.pick(10) == 0 { .None } else { .Some([t.draw<u8>(), t.draw<u8>(), t.draw<u8>(), t.draw<u8>()]) }
+        http.ws_encode_frame_into(mut wire, t.pick(4) != 0, op, payload, mask)
+    }
+    let out: Vec<u8> = wire.view_of().to_vec()
+    match t.pick(4) {
+        0 => if out.len() > 0 {
+            let i: u64 = t.pick(out.len())
+            out[i] = out[i] ^ (t.pick(255) + 1).to_u8()
+        },
+        1 => out.truncate(t.pick(out.len() + 1)),
+        _ => (),
+    }
+    out
+}
+
+/// One trial of "fragmented messages".
+priv fn fragments_trial(mut t: std.Tape) -> bool {
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    let expected: Vec<Vec<u8>> = []
+    let messages: u64 = t.pick(5) + 1
+    for _ in 0..messages {
+        let text: bool = t.bool()
+        let whole: Vec<u8> = if text { std.bytes.of_str(t.utf8(200)) } else { t.bytes(200) }
+        let parts: u64 = t.pick(4) + 1
+        let at: u64 = 0
+        for p in 0..parts {
+            let last: bool = p + 1 == parts
+            let end: u64 = if last { whole.len() } else { std.num.min(whole.len(), at + t.pick(whole.len() + 1)) }
+            let op: u8 = if p > 0 { 0x0u8 } else if text { 0x1u8 } else { 0x2u8 }
+            http.ws_encode_frame_into(mut wire, last, op, whole[at..end], .Some([0x12u8, 0x34u8, 0x56u8, 0x78u8]))
+            at = end
+            // A ping may sit between fragments.
+            if !last && t.pick(4) == 0 {
+                http.ws_encode_frame_into(mut wire, true, 0x9u8, std.bytes.of_str("p"), .Some([1u8, 2u8, 3u8, 4u8]))
+            }
+        }
+        expected.push(whole)
+    }
+    let frames: WsFrames = WsFrames { partial: std.bytes.Bytes.new() }
+    let got: Vec<Vec<u8>> = []
+    let rx: [u8] = wire.view_of()
+    let at: u64 = 0
+    loop {
+        match ws_next(mut frames, rx[at..], MAX) {
+            .Message { payload, consumed } => {
+                got.push(payload)
+                at += consumed
+            },
+            .Pong { consumed, .. } | .Skip { consumed } => at += consumed,
+            .Incomplete => break,
+            _ => return false,
+        }
+    }
+    at == rx.len() && got == expected
+}
+
+test "fragmented messages reassemble exactly" {
+    verify.property(seed: 1006, trials: 1500) { mut t => fragments_trial(mut t) }
+}
+
+test "control frames and close codes follow RFC 6455" {
+    let mask: Option<[u8; 4]> = .Some([9u8, 8u8, 7u8, 6u8])
+    let frames: WsFrames = WsFrames { partial: std.bytes.Bytes.new() }
+    let big_ping: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut big_ping, true, 0x9u8, std.bytes.of_str(std.text.repeat("x", 126)), mask)
+    assert ws_next(mut frames, big_ping.view_of(), MAX) is .Fail { code: 1002u16 }
+    let one_byte_close: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut one_byte_close, true, 0x8u8, [3u8], mask)
+    assert ws_next(mut frames, one_byte_close.view_of(), MAX) is .Fail { code: 1002u16 }
+    let reserved: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut reserved, true, 0x8u8, [0x03u8, 0xEDu8], mask)
+    assert ws_next(mut frames, reserved.view_of(), MAX) is .Fail { code: 1002u16 }
+    let going_away: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut going_away, true, 0x8u8, [0x03u8, 0xE9u8], mask)
+    assert ws_next(mut frames, going_away.view_of(), MAX) is .Close { code: 1001u16, .. }
+    let bad_text: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut bad_text, true, 0x1u8, [0xFFu8, 0xFEu8], mask)
+    // http rejects it as malformed (1002); text split across fragments gets 1007 here.
+    let bad: WsStep = ws_next(mut frames, bad_text.view_of(), MAX)
+    assert bad is .Fail { code: 1002u16 } || bad is .Fail { code: 1007u16 }
+    let split: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut split, false, 0x1u8, [0xE2u8], mask)
+    http.ws_encode_frame_into(mut split, true, 0x0u8, [0x28u8], mask)
+    let fresh: WsFrames = WsFrames { partial: std.bytes.Bytes.new() }
+    let first: WsStep = ws_next(mut fresh, split.view_of(), MAX)
+    let .Skip { consumed } = first else { assert false; return }
+    assert ws_next(mut fresh, split.view_of()[consumed..], MAX) is .Fail { code: 1007u16 }
+    let unmasked: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut unmasked, true, 0x1u8, std.bytes.of_str("hi"), .None)
+    assert ws_next(mut frames, unmasked.view_of(), MAX) is .Fail { code: 1002u16 }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Events between processes.
+
+/// One trial of "forwarded events".
+priv fn events_trial(mut t: std.Tape) -> bool {
+    let topic: str = t.utf8(40)
+    let frame: http.SseFrame = http.SseFrame { event: t.utf8(20), id: t.ascii(10), data: t.utf8(300) }
+    let back: Option<(str, http.SseFrame)> = decode_event(encode_event(topic, frame).view_of())
+    let same: bool = match back {
+        .Some(ev) => ev.0 == topic && ev.1.event == frame.event && ev.1.id == frame.id && ev.1.data == frame.data,
+        .None => false,
+    }
+    let _ = decode_event(t.bytes(200))
+    same
+}
+
+test "forwarded events survive encoding, and junk never breaks decoding" {
+    verify.property(seed: 8080, trials: 2000) { mut t => events_trial(mut t) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Internal requests (WebSocket messages and stream steps).
+
+/// One trial of "internal requests carry".
+priv fn internal_trial(mut t: std.Tape) -> bool {
+    let target: str = "/s/${t.pick(1000)}?q=${t.pick(1000)}"
+    let payload: Vec<u8> = t.bytes(500)
+    match internal_wire(target, STREAM_STEP_HEADER, "${t.pick(100)}", payload) {
+        .Some(req) => req.method() is .Connect && req.body_bytes() == payload.view_of() && req.header(STREAM_STEP_HEADER) is .Some(_),
+        .None => false,
+    }
+}
+
+/// One trial of "no target can add headers": any bytes in the target or value either are
+/// refused or arrive as one request whose only private header is the one given.
+priv fn injection_trial(mut t: std.Tape) -> bool {
+    let pieces: [str; 8] = ["/s", "\r\n", " HTTP/1.1", "X-Pressure-Step: 9", "\n", "\t", "?a=b", "%0d%0a"]
+    let target: str = ""
+    for _ in 0..(t.pick(6) + 1) {
+        if t.bool() { target.push(pieces[t.pick(8)]) } else { target.push(t.utf8(6)) }
+    }
+    let value: str = if t.bool() { "${t.pick(50)}" } else { "1${pieces[t.pick(8)]}" }
+    let header: str = if t.bool() { STREAM_STEP_HEADER.clone() } else { "" }
+    let payload: Vec<u8> = t.bytes(64)
+    match internal_wire(target, header, value, payload) {
+        .None => true,
+        .Some(req) => {
+            let step: Option<str> = req.header(STREAM_STEP_HEADER)
+            let expected: bool = if header.is_empty() { step is .None } else { step == .Some(value) }
+            expected && req.body_bytes() == payload.view_of() && req.header("x-pressure-stream") is .None
+        },
+    }
+}
+
+test "no target or value can add headers to an internal request" {
+    verify.property(seed: 2616, trials: 3000) { mut t => injection_trial(mut t) }
+    assert internal_wire("/a\r\nX-Pressure-Step: 9", "", "", []) is .None
+    assert internal_wire("/a", STREAM_STEP_HEADER, "1\r\nX-Pressure-Stream: 1", []) is .None
+}
+
+@tag("fuzz")
+test "fuzz internal request injection" (seed: u64, mut t: std.Tape) { assert injection_trial(mut t) }
+
+test "internal requests carry any payload exactly" {
+    verify.property(seed: 4242, trials: 1500) { mut t => internal_trial(mut t) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Raw HTTP requests through a whole app.
+
+@derive(Copy)
+pub struct FuzzState {}
+
+@derive(std.Json)
+pub struct FuzzItem {
+    pub name: str,
+    pub n: i64,
+}
+
+priv fn f_user(mut c: Ctx<FuzzState>, _s: FuzzState) {
+    let tags: Vec<str> = c.query_all("t")
+    let out: Vec<str> = [c.param("id"), c.query("q") ?? "", c.default_query("p", "1"), "${tags.len()}"]
+    c.json(200, out)
+}
+
+priv fn f_file(mut c: Ctx<FuzzState>, _s: FuzzState) { c.text(200, c.param("path")) }
+
+priv fn f_json(mut c: Ctx<FuzzState>, _s: FuzzState) {
+    let item: FuzzItem = c.bind_json<FuzzState, FuzzItem>() catch {
+        BindError { .. } => return c.abort_with_status(400),
+    }
+    c.json(201, item)
+}
+
+priv fn f_form(mut c: Ctx<FuzzState>, _s: FuzzState) { c.text(200, c.post_form("a") ?? "-") }
+
+priv fn f_who(mut c: Ctx<FuzzState>, _s: FuzzState) {
+    c.text(200, "${c.cookie("s") ?? ""}|${c.bearer() ?? ""}|${c.client_ip()}|${c.header("x") ?? ""}|${c.content_type()}|${c.raw_query()}")
+}
+
+priv fn f_echo(mut c: Ctx<FuzzState>, _s: FuzzState) {
+    c.set("k", c.body_text())
+    let body: Vec<u8> = c.body_bytes().to_vec()
+    c.data(200, "application/octet-stream", body)
+}
+
+priv fn fuzz_app() -> App<FuzzState> needs { std.sys.Fs } fails { BuildError, StaticError } {
+    let e = Engine.new(FuzzState {})
+    e.use(secure_headers<FuzzState>())
+    e.use(cors_any<FuzzState>())
+    e.use(request_id<FuzzState>())
+    e.get("/users/:id", f_user)
+    e.get("/files/*path", f_file)
+    e.post("/json", f_json)
+    e.post("/form", f_form)
+    e.get("/who", f_who)
+    let g = e.group("/api/v1")
+    g.put("/echo/:x", f_echo)
+    e.mount(move g)
+    e.static_dir("/static", "public")?
+    e.build()?
+}
+
+/// A raw request built from random pieces: a method, a path mixing routes, odd segments and
+/// escapes, a query, some headers and a body.
+priv fn random_request(mut t: std.Tape) -> std.bytes.Bytes {
+    let methods: [str; 8] = ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "GET"]
+    let pieces: [str; 16] = ["users", "files", "json", "form", "who", "api", "v1", "echo", "static", "..", ".", "%2e%2e", "a.txt", "%zz", "", "secret.txt"]
+    let routes: [str; 8] = ["GET /users/", "GET /files/", "POST /json", "POST /form", "GET /who", "PUT /api/v1/echo/", "GET /static/", "OPTIONS /json"]
+    let method: str = methods[t.pick(8)].clone()
+    let path: str = ""
+    if t.bool() {
+        // A real route, with odd parameters and static paths.
+        let route: str = routes[t.pick(8)]
+        let space: u64 = route.find(" ") ?? 0
+        method = route[..space].clone()
+        path.push(route[space + 1..])
+        if route.ends_with("/") {
+            for i in 0..(t.pick(3) + 1) {
+                if i > 0 { path.push("/") }
+                if t.pick(3) == 0 { path.push(url_safe(t.ascii(12))) } else { path.push(pieces[t.pick(16)]) }
+            }
+        }
+    } else {
+        for _ in 0..(t.pick(6) + 1) {
+            path.push("/")
+            if t.pick(5) == 0 { path.push(url_safe(t.ascii(12))) } else { path.push(pieces[t.pick(16)]) }
+        }
+    }
+    if t.bool() {
+        path.push("?")
+        for i in 0..t.pick(5) {
+            if i > 0 { path.push(if t.bool() { "&" } else { ";" }) }
+            path.push(["q", "t", "p", "a", ""][t.pick(5)])
+            if t.bool() { path.push("=") }
+            path.push(url_safe(t.ascii(10)))
+        }
+    }
+    let body: str = match if path.starts_with("/json") && t.bool() { 1 } else { t.pick(4) } {
+        0 => "",
+        1 => "{\"name\":\"${url_safe(t.ascii(8))}\",\"n\":${t.int_span(-5, 5)}}",
+        2 => "a=${url_safe(t.ascii(8))}&b=%41%zz+c",
+        _ => url_safe(t.ascii(60)),
+    }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx.push_str("$method $path HTTP/1.1\r\nHost: fuzz\r\n")
+    if t.bool() { rx.push_str("Cookie: s=${url_safe(t.ascii(8))}; ${url_safe(t.ascii(6))}\r\n") }
+    if t.bool() { rx.push_str("Authorization: Bearer ${url_safe(t.ascii(10))}\r\n") }
+    if t.bool() { rx.push_str("X-Forwarded-For: ${url_safe(t.ascii(15))}\r\n") }
+    if t.bool() { rx.push_str("Origin: http://${url_safe(t.ascii(8))}\r\n") }
+    let types: [str; 4] = ["application/json", "application/x-www-form-urlencoded", "text/plain", ""]
+    let kind: u64 = if path.starts_with("/json") && t.bool() { 0 } else { t.pick(4) }
+    rx.push_str("Content-Type: ${types[kind]}\r\n")
+    rx.push_str("Content-Length: ${body.len()}\r\n\r\n$body")
+    rx
+}
+
+/// `s` without the bytes that cannot appear in a request line or header value.
+priv fn url_safe(s: str) -> str {
+    let out: str = ""
+    for ch in s.chars() {
+        if ch > ' ' && ch != '\x7f' { out.push_char(ch) }
+    }
+    out
+}
+
+/// The app [[fuzz_app]] over an in-memory `public/` folder, with a secret file beside it.
+priv fn fuzz_shard() -> Shard<FuzzState> needs { std.sys.Fs } fails { BuildError, StaticError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("public/sub")?
+    std.sys.write_text("public/a.txt", "hello")?
+    std.sys.write_text("public/sub/index.html", "<p>sub</p>")?
+    std.sys.write_text("secret.txt", "TOP-SECRET")?
+    Shard.new(fuzz_app()?)
+}
+
+/// One trial of "random requests": a well-formed answer, and never the secret file.
+priv fn request_trial(mut t: std.Tape, mut shard: Shard<FuzzState>, mut rt: verify.ReachTracker) -> bool {
+    let rx: std.bytes.Bytes = random_request(mut t)
+    let scan: u64 = 0
+    match http.next_request(rx.view_of(), mut scan, 1024 * 1024) {
+        http.Parsed.Whole { req } => {
+            let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+            shard.serve(req, rx.view_of(), std.bytes.of_str("Thu, 31 Dec 2026 12:00:00 GMT"), false, mut tx)
+            let out: str = std.bytes.to_str(tx.view_of()) ?? ""
+            rt.sometimes("served", true)
+            rt.sometimes("a 200", out.starts_with("HTTP/1.1 200"))
+            rt.sometimes("a 201", out.starts_with("HTTP/1.1 201"))
+            rt.sometimes("a 400", out.starts_with("HTTP/1.1 400"))
+            rt.sometimes("a 404", out.starts_with("HTTP/1.1 404"))
+            rt.sometimes("a static file", out.ends_with("hello"))
+            out.starts_with("HTTP/1.1 ") && out.contains("\r\n\r\n") && !out.contains("TOP-SECRET")
+        },
+        // The parser refused it: nothing of Pressure's ran.
+        _ => true,
+    }
+}
+
+test "random requests always get a well-formed answer and never a file outside public" {
+    provide { std.sys.MemFs } {
+        let shard: Shard<FuzzState> = fuzz_shard()?
+        let rt: verify.ReachTracker = verify.ReachTracker.new()
+        for name in ["served", "a 200", "a 201", "a 400", "a 404", "a static file"] { rt.expect(.Sometimes, name) }
+        verify.property(seed: 7230, trials: 3000) { mut t => request_trial(mut t, mut shard, mut rt) }
+        rt.assert_all()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fuzz targets: one trial per seed, for `blood test pressure -k fuzz --fuzz 60s --engine vm`,
+// which searches for inputs that reach new code. Plain runs try seeds 0-7.
+
+@tag("fuzz")
+test "fuzz websocket frames" (seed: u64, mut t: std.Tape) {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    assert frames_trial(mut t, mut rt)
+}
+
+@tag("fuzz")
+test "fuzz websocket fragments" (seed: u64, mut t: std.Tape) { assert fragments_trial(mut t) }
+
+@tag("fuzz")
+test "fuzz forwarded events" (seed: u64, mut t: std.Tape) { assert events_trial(mut t) }
+
+@tag("fuzz")
+test "fuzz internal requests" (seed: u64, mut t: std.Tape) { assert internal_trial(mut t) }
+
+@tag("fuzz")
+test "fuzz http requests" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs } {
+        let shard: Shard<FuzzState> = fuzz_shard()?
+        let rt: verify.ReachTracker = verify.ReachTracker.new()
+        assert request_trial(mut t, mut shard, mut rt)
+    }
+}

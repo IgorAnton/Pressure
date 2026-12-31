@@ -356,6 +356,25 @@ examples/loadgen   a keep-alive load generator    loadgen <port> <path> <conns> 
 
 `blood test` runs every test, and `blood lint` should report 0 findings.
 
+`pressure/fuzz_tests.blood` throws random input at the code that reads what clients send:
+WebSocket frames and fragments, raw HTTP requests through a whole app (routes, parameters,
+query strings, cookies, JSON and form bodies, static files), the internal requests behind
+WebSocket messages and stream steps, and the events processes forward to each other. Each
+property runs 1,500 to 3,000 inputs on every `blood test`. Reach checks fail the test if the
+interesting cases never come up (a close frame, a `201`, a static file), so a generator that
+drifts can't pass without testing anything. Two things are checked beyond "no trap": a static
+route never serves a file outside its folder, and no target or value can add headers to an
+internal request. For a longer, coverage-guided search, run one target at a time:
+
+```
+blood test pressure -k "fuzz websocket frames" --fuzz 120s --engine vm
+blood test pressure -k "fuzz http requests" --seeds 0:20000 --engine native
+```
+
+The HTTP target needs the native engine because it uses an in-memory filesystem. When they
+were added, every target ran clean: 2 minutes each under `--fuzz` (about 104,000 cases) and
+20,000 HTTP seeds. CI fuzzes each target for 20 seconds on Linux.
+
 ## Not yet
 
 - Panic recovery. A Blood trap ends the process by design, so use recoverable failures in

@@ -58,6 +58,12 @@ jobs:
           blood pkg fetch
           blood pkg lock --frozen
       - run: blood test
+      - name: Fuzz (20 s per target)
+        if: runner.os == 'Linux'
+        run: |
+          for k in "websocket frames" "websocket fragments" "forwarded events" "internal requests" "internal request injection"; do
+            blood test pressure -k "fuzz $k" --fuzz 20s --engine vm
+          done
       - name: Lint
         run: |
           blood lint | tee lint.txt
