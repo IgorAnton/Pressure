@@ -121,22 +121,28 @@ pub struct WsAdopted {
     pub inits: Vec<str>,
 }
 
-priv struct WsPrepared {
-    route: u32,
-    target: str,
-    subs: Vec<str>,
-    inits: Vec<str>,
+/// A WebSocket handshake the Exchange answered with `101`, waiting for its socket.
+pub struct WsPending {
+    pub route: u32,
+    pub target: str,
+    pub subs: Vec<str>,
+    pub inits: Vec<str>,
 }
 
 priv struct WsInboxState {
-    prepared: Map<u64, WsPrepared> = Map.new(),
+    pending: Map<u64, WsPending> = Map.new(),
     adopted: Vec<WsAdopted> = [],
 }
 
 /// Where [[WsWrap]] leaves upgraded sockets for [[serve_stream]]'s socket loop.
 pub service WsInbox {
-    fn prepare(request_id: u64, route: u32, target: str, subs: Vec<str>, inits: Vec<str>);
-    fn adopt(request_id: u64, conn: http.ConnId, fd: i32, buffered: Vec<u8>) -> bool;
+    /// Records the handshake of request `request_id`.
+    fn prepare(request_id: u64, pending: WsPending);
+    /// Takes the handshake of request `request_id` back, once its socket arrives.
+    fn claim(request_id: u64) -> Option<WsPending>;
+    /// Hands a socket to the loop.
+    fn adopt(socket: WsAdopted);
+    /// Takes the sockets handed over since the last call.
     fn take() -> Vec<WsAdopted>;
 }
 
@@ -147,16 +153,19 @@ priv fn ws_inbox_new() -> std.sync.Mutex<WsInboxState> {
 /// The in-memory [[WsInbox]] [[serve_stream]] provides.
 pub layer pressure.WsInbox.Memory: WsInbox {
     let st: std.sync.Mutex<WsInboxState> = ws_inbox_new()
-    fn prepare(request_id: u64, route: u32, target: str, subs: Vec<str>, inits: Vec<str>) {
+    fn prepare(request_id: u64, pending: WsPending) {
         std.sync.Mutex.with<WsInboxState, ()>(st, |mut s: WsInboxState| {
-            let _ = s.prepared.put(request_id, WsPrepared { route, target: target.clone(), subs: subs.clone(), inits: inits.clone() })
+            let _ = s.pending.put(request_id, pending.clone())
         })
     }
-    fn adopt(request_id: u64, conn: http.ConnId, fd: i32, buffered: Vec<u8>) -> bool {
-        std.sync.Mutex.with<WsInboxState, bool>(st, |mut s: WsInboxState| -> bool {
-            let .Some(p) = s.prepared.remove(request_id) else { return false }
-            s.adopted.push(WsAdopted { conn, fd, buffered: buffered.clone(), route: p.route, target: p.target, subs: p.subs, inits: p.inits })
-            true
+    fn claim(request_id: u64) -> Option<WsPending> {
+        std.sync.Mutex.with<WsInboxState, Option<WsPending>>(st, |mut s: WsInboxState| -> Option<WsPending> {
+            s.pending.remove(request_id)
+        })
+    }
+    fn adopt(socket: WsAdopted) {
+        std.sync.Mutex.with<WsInboxState, ()>(st, |mut s: WsInboxState| {
+            s.adopted.push(socket.clone())
         })
     }
     fn take() -> Vec<WsAdopted> {
@@ -166,9 +175,14 @@ pub layer pressure.WsInbox.Memory: WsInbox {
     }
 }
 
+/// Everything [[serve_stream]] wraps around the application's `http.Exchange`; provide it inside
+/// that layer to try WebSocket and stream routes on an `http.TestServer`.
+pub bundle pressure.Streaming = { pressure.WsInbox.Memory, pressure.Streams.Memory, pressure.WsWrap }
+
 /// Wraps the application's `http.Exchange`: everything passes through, except that a WebSocket
-/// upgrade has its private headers removed and its socket handed to [[WsInbox]].
-pub layer pressure.WsWrap: http.Exchange needs { http.Exchange, WsInbox, std.sys.Net } {
+/// upgrade has its private headers removed and its socket handed to [[WsInbox]], and a stream
+/// ([[Engine.stream]]) is kept in [[Streams]] and pulled by running its step handler.
+pub layer pressure.WsWrap: http.Exchange needs { http.Exchange, WsInbox, Streams } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.Exchange.routes(mut b)? }
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict { http.Exchange.check_head(meta, req) }
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
@@ -181,26 +195,41 @@ pub layer pressure.WsWrap: http.Exchange needs { http.Exchange, WsInbox, std.sys
                 head.headers.remove(WS_TARGET)
                 head.headers.remove(WS_SUB)
                 head.headers.remove(WS_INIT)
-                WsInbox.prepare(meta.request_id, flight.raw().to_u32(), target, subs, inits)
+                WsInbox.prepare(meta.request_id, WsPending { route: flight.raw().to_u32(), target, subs, inits })
                 .Upgrade { head, flight }
+            },
+            .Pull { head, flight } => {
+                if take_stream_run(mut head, req, flight.raw().to_u32()) is .Some(run) && !(req.head.method is .Head) {
+                    Streams.start(meta.request_id, run)
+                }
+                .Pull { head, flight }
             },
             other => other,
         }
     }
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) { http.Exchange.on_send(meta, mut head) }
-    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { http.Exchange.pull(meta, flight, mut out) }
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let .Some(run) = Streams.take(meta.request_id) else { return http.Exchange.pull(meta, flight, mut out) }
+        let step: http.PullStep = stream_pull(meta, mut run, mut out)
+        if step is .More | .Wait { Streams.start(meta.request_id, run) }
+        if step is .More { Streams.produced() }
+        step
+    }
     fn pipe_chunk(meta: http.RequestMeta, flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {
         http.Exchange.pipe_chunk(meta, flight, chunk, done, mut out)
     }
     fn on_upgrade(meta: http.RequestMeta, _flight: http.FlightId, move d: http.DetachedConn) -> Option<http.DetachedConn> {
+        // Not a handshake we answered: give it back, and http closes it.
+        let .Some(p) = WsInbox.claim(meta.request_id) else { return .Some(d) }
         let buffered: Vec<u8> = d.buffered_view().to_vec()
         let (conn, fd, _rest) = d.into_raw()
-        if !WsInbox.adopt(meta.request_id, conn, fd, buffered) {
-            std.sys.Net.close(std.os.from_raw(fd)) ?? ()
-        }
+        WsInbox.adopt(WsAdopted { conn, fd, buffered, route: p.route, target: p.target, subs: p.subs, inits: p.inits })
         .None
     }
-    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) { http.Exchange.on_close(meta, reason) }
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        Streams.forget(meta.request_id)
+        http.Exchange.on_close(meta, reason)
+    }
 }
 
 priv fn hex_text(hex: str) -> str {
@@ -392,38 +421,13 @@ priv fn WsSockets.process(mut w: WsSockets, slot: u64, router: http.Router) need
 /// Runs one message through the Exchange as a `CONNECT` request to the handshake's target.
 priv fn WsSockets.dispatch(mut w: WsSockets, slot: u64, payload: [u8], router: http.Router) needs { http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock} {
     let target: str = w.conns[slot].target.clone()
-    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(target.len() + payload.len() + 64)
-    rx.push_str("POST ")
-    rx.push_str(target)
-    rx.push_str(" HTTP/1.1\r\nHost: ws\r\nContent-Length: ")
-    rx.push_u64(payload.len())
-    rx.push_str("\r\n\r\n")
-    rx.push_bytes(payload)
-    let scan: u64 = 0
-    let wire: http.WireRequest = match http.next_request(rx.view_of(), mut scan, WS_MAX_MESSAGE + 4096) {
-        http.Parsed.Whole { req } => req,
-        _ => return w.fail(slot, 1011u16),
-    }
-    let req: http.Request = http.Request.from_wire(wire, move rx)
-    req.head.method = .Connect
-    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
-    let path_off: u64 = path_offset(req.head)
-    let found: http.MatchResult = router.match_bytes(.Connect, http.path_bytes(req.rx.view_of(), req.head), mut spans)
-    let .Found { index, param_count } = found else { return w.fail(slot, 1011u16) }
-    if index.to_u32() != w.conns[slot].route { return w.fail(slot, 1011u16) }
-    for i in 0..param_count.to_u64() {
-        let sp: http.ParamSpan = spans[i]
-        let off: u64 = if sp.len == 0u32 { path_off } else { path_off + sp.off.to_u64() }
-        req.params[i] = std.bytes.Span { off: off.to_u32(), len: sp.len }
-    }
-    req.param_count = param_count
-    req.route_id = index.to_u32()
-    req.match_status = 200u16
+    let .Some(req) = internal_request(target, payload, router, w.conns[slot].route) else { return w.fail(slot, 1011u16) }
+    let index: u32 = req.route_id
     let meta: http.RequestMeta = http.RequestMeta {
         request_id: w.next_id,
         start_ns: std.sys.Clock.now(),
         conn_id: w.conns[slot].conn,
-        route_id: index.to_u32(),
+        route_id: index,
         match_status: 200u16,
         body_plan: .Buffer { max_bytes: .None },
         trace: .None,
@@ -551,4 +555,52 @@ priv fn sock_send(fd: i32, tx: std.bytes.Bytes, at: u64) -> Result<u64, std.sys.
     let r: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(f, tx, at)
     let _ = std.os.into_raw(move f)
     r
+}
+
+/// Builds the internal `CONNECT` request for `target` with `payload` as its body (and, when
+/// `header` is not empty, the header `header: value`), unrouted. `None` if it does not parse.
+priv fn internal_wire(target: str, header: str, value: str, payload: [u8]) -> Option<http.Request> {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(target.len() + header.len() + value.len() + payload.len() + 64)
+    rx.push_str("POST ")
+    rx.push_str(target)
+    rx.push_str(" HTTP/1.1\r\nHost: internal\r\n")
+    if !header.is_empty() {
+        rx.push_str(header)
+        rx.push_str(": ")
+        rx.push_str(value)
+        rx.push_str("\r\n")
+    }
+    rx.push_str("Content-Length: ")
+    rx.push_u64(payload.len())
+    rx.push_str("\r\n\r\n")
+    rx.push_bytes(payload)
+    let scan: u64 = 0
+    let wire: http.WireRequest = match http.next_request(rx.view_of(), mut scan, rx.len() + 1) {
+        http.Parsed.Whole { req } => req,
+        _ => return .None,
+    }
+    let req: http.Request = http.Request.from_wire(wire, move rx)
+    req.head.method = .Connect
+    .Some(req)
+}
+
+/// Builds the internal `CONNECT` request that runs route `route` (a WebSocket message handler)
+/// for `target`, with `payload` as its body and the target's path params, or `None` when the
+/// target no longer routes there.
+priv fn internal_request(target: str, payload: [u8], router: http.Router, route: u32) -> Option<http.Request> {
+    let .Some(req) = internal_wire(target, "", "", payload) else { return .None }
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
+    let path_off: u64 = path_offset(req.head)
+    let found: http.MatchResult = router.match_bytes(.Connect, http.path_bytes(req.rx.view_of(), req.head), mut spans)
+    let .Found { index, param_count } = found else { return .None }
+    if index.to_u32() != route { return .None }
+    for i in 0..param_count.to_u64() {
+        let sp: http.ParamSpan = spans[i]
+        let off: u64 = if sp.len == 0u32 { path_off } else { path_off + sp.off.to_u64() }
+        req.params[i] = std.bytes.Span { off: off.to_u32(), len: sp.len }
+    }
+    req.param_count = param_count
+    req.route_id = route
+    req.match_status = 200u16
+    .Some(req)
 }

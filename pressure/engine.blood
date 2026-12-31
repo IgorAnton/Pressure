@@ -11,7 +11,8 @@ pub struct RouteDef<S> {
     pub any: bool = false,
     pub path: str,
     pub handlers: Vec<fn(mut Ctx<S>, S)>,
-    /// What the route is: [[KIND_PLAIN]], [[KIND_SSE]], [[KIND_WS]] or [[KIND_WS_MESSAGE]].
+    /// What the route is: [[KIND_PLAIN]], [[KIND_SSE]], [[KIND_WS]], [[KIND_WS_MESSAGE]],
+    /// [[KIND_STREAM]] or [[KIND_STREAM_STEP]].
     pub kind: u8 = 0u8,
 }
 
@@ -357,4 +358,33 @@ pub fn Group.ws<S>(mut g: Group<S>, path: str, on_connect: fn(mut Ctx<S>, S), on
 /// Registers a WebSocket endpoint at `path`; see [[Group.ws]].
 pub fn Engine.ws<S>(mut e: Engine<S>, path: str, on_connect: fn(mut Ctx<S>, S), on_message: fn(mut Ctx<S>, S)) {
     e.root.ws(path, on_connect, on_message)
+}
+
+/// A streamed-body route ([[Engine.stream]]).
+pub const KIND_STREAM: u8 = 4u8
+/// The step handler of a stream route, registered under `CONNECT` on the same path.
+pub const KIND_STREAM_STEP: u8 = 5u8
+
+/// Registers a streamed response at `path` under the group's prefix, for `GET` (and `HEAD`).
+/// `start` (after the group's middleware) runs once: it may write a normal response, or call
+/// [[Ctx.stream]] to start a chunked body, whose first chunk is whatever it wrote. `step` (after
+/// the same middleware) then runs for every further chunk, with the request's path, params and
+/// query, and [[Ctx.cursor]] holding where the previous call left off. It writes the chunk and
+/// calls [[Ctx.set_cursor]], [[Ctx.end_stream]] or [[Ctx.wait_stream]]. The client's socket
+/// paces it: steps run only while the client keeps up. Needs [[serve_stream]].
+pub fn Group.stream<S>(mut g: Group<S>, path: str, start: fn(mut Ctx<S>, S), step: fn(mut Ctx<S>, S)) {
+    let full: str = join_paths(g.prefix, path)
+    let hs: Vec<fn(mut Ctx<S>, S)> = []
+    for m in g.middleware { hs.push(m) }
+    hs.push(start)
+    g.routes.push(RouteDef<S> { method: .Get, path: full.clone(), handlers: hs, kind: KIND_STREAM })
+    let ss: Vec<fn(mut Ctx<S>, S)> = []
+    for m in g.middleware { ss.push(m) }
+    ss.push(step)
+    g.routes.push(RouteDef<S> { method: .Connect, path: full, handlers: ss, kind: KIND_STREAM_STEP })
+}
+
+/// Registers a streamed response at `path`; see [[Group.stream]].
+pub fn Engine.stream<S>(mut e: Engine<S>, path: str, start: fn(mut Ctx<S>, S), step: fn(mut Ctx<S>, S)) {
+    e.root.stream(path, start, step)
 }

@@ -285,13 +285,45 @@ network, so message handlers can only be reached over a socket. `pressure.serve_
 (config, stop)` also stops when an `Atomic<bool>` turns `true`, which is handy in tests:
 `examples/chat/chat_tests.blood` runs two real clients against a real server.
 
+## Streamed responses
+
+For bodies too big to build in memory, or produced over time, a stream route gives a chunked
+body built one step at a time:
+
+```blood
+fn export(mut c: pressure.Ctx<State>, _s: State) {           // runs once
+    c.stream("text/plain; charset=utf-8", "0")             // content type, first cursor
+}
+
+fn export_step(mut c: pressure.Ctx<State>, _s: State) {      // runs per chunk
+    let i: u64 = std.num.parse_u64(c.cursor()) ?? 0
+    c.write("row $i\n")
+    if i == 999_999 { c.end_stream() } else { c.set_cursor("${i + 1}") }
+}
+
+e.stream("/export", export, export_step)
+```
+
+Both are ordinary pure handlers with the group's middleware. The start one may refuse with a
+normal response instead of calling `c.stream`. The step one gets the request's path, params
+and query, its position in `c.cursor()` (a string it sets with `c.set_cursor`) and its number
+in `c.step()`, and may `perform` effects: `examples/site` exports its notes this way, one
+`notes.at` lookup per chunk. `c.end_stream()` finishes, `c.wait_stream()` asks again a few
+milliseconds later (for data that isn't ready yet).
+
+`serve_stream` runs steps only while the client keeps reading, so a slow client never makes
+the server buffer the body. Consecutive small steps are sent together, up to 16 KiB per write:
+on WSL2, a million 24-byte steps stream in about 1.2 s with the server at 2.9 MB RSS. To try
+stream or WebSocket routes on an `http.TestServer`, provide `pressure.Streaming` inside your
+Exchange layer, as `examples/site` does in its test.
+
 ## Layout
 
 ```
 pressure/          the library: engine, context, router glue, server, adapter, middleware, tests
 examples/hello     a small JSON + HTML app        blood build hello.main -o hello.exe
 examples/multicore one worker per CPU             blood build multicore.main -o multicore.exe
-examples/site      static files, effects, live SSE feed   blood build site.main -o site.exe, run in examples/site
+examples/site      static files, effects, live SSE feed, streamed export   blood build site.main -o site.exe, run in examples/site
 examples/chat      WebSocket chat rooms             blood build chat.main -o chat.exe, run in examples/chat
 examples/bench     benchmarks + zero-allocation tests   blood bench examples/bench
 examples/loadgen   a keep-alive load generator    loadgen <port> <path> <conns> <reqs-per-conn>
@@ -303,10 +335,9 @@ examples/loadgen   a keep-alive load generator    loadgen <port> <path> <conns> 
 
 - Panic recovery. A Blood trap ends the process by design, so use recoverable failures in
   handlers instead of `v[i]` on untrusted input.
-- Streamed (chunked) response bodies. `http` has them, but Pressure doesn't expose them yet.
 - Multi-core serving on Windows, which has no `SO_REUSEPORT` load balancing.
 - Effects, SSE and WebSockets on the multi-core runtime: `serve_io` and `serve_stream` run one
-  reactor. While WebSockets are open, `serve_stream` wakes every 5 ms to poll them.
+  reactor. While WebSockets or streams are open, `serve_stream` wakes every 5 ms to poll them.
   Static files and pure routes scale across cores with `run_worker`.
 
 ## License

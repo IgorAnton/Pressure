@@ -51,6 +51,27 @@ priv fn reply_json(mut c: pressure.Ctx<State>, _s: State, r: Result<str, str>) {
     }
 }
 
+/// A plain-text export, streamed one note per chunk: the step handler asks the Notes effect for
+/// the note at the cursor and ends past the last one.
+priv fn export(mut c: pressure.Ctx<State>, _s: State) {
+    c.stream("text/plain; charset=utf-8", "0")
+}
+
+priv fn export_step(mut c: pressure.Ctx<State>, _s: State) {
+    c.perform("notes.at", c.cursor(), exported)
+}
+
+priv fn exported(mut c: pressure.Ctx<State>, _s: State, r: Result<str, str>) {
+    let i: u64 = std.num.parse_u64(c.cursor()) ?? 0
+    match r {
+        .Ok(note) => {
+            c.write("${i + 1}. $note\n")
+            c.set_cursor("${i + 1}")
+        },
+        .Err(_) => c.end_stream(),
+    }
+}
+
 /// The routes: the API, plus every file under `public_dir` preloaded at `/`.
 pub fn app(public_dir: str) -> pressure.App<State> needs { std.sys.Fs } fails { pressure.BuildError, pressure.StaticError } {
     let e = pressure.Engine.new(State {})
@@ -61,18 +82,25 @@ pub fn app(public_dir: str) -> pressure.App<State> needs { std.sys.Fs } fails { 
     api.get("/notes", list_notes)
     api.post("/notes", add_note)
     api.sse("/events", events)
+    api.stream("/notes.txt", export, export_step)
     e.mount(move api)
     e.static_dir("/", public_dir)?
     e.build()?
 }
 
-/// Note storage: one note per line in `path`, read and written as JSON lists.
+/// Note storage: one note per line in `path`. `notes.list` and `notes.add` answer with the JSON
+/// list; `notes.at` with the note at an index.
 layer site.Notes: pressure.Effects needs { std.sys.Fs } {
     let path: str = "notes.txt"
     fn perform(op: str, input: str) -> str fails { pressure.EffectError } {
         let notes: Vec<str> = read_notes(path)?
         match op {
             "notes.list" => (),
+            "notes.at" => {
+                let i: u64 = std.num.parse_u64(input) ?? notes.len()
+                if i >= notes.len() { fail pressure.EffectError { message: "no note $input" } }
+                return notes[i].clone()
+            },
             "notes.add" => {
                 notes.push(input.replace("\n", " "))
                 let text: str = std.text.join(notes, "\n")
@@ -124,26 +152,33 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
     }
 }
 
-test "the site serves files, stores notes and opens the live feed" {
+test "the site serves files, stores notes, opens the live feed and streams the export" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("public/css")?
         std.sys.write_text("public/index.html", "<h1>notes</h1>")?
         provide { site.Notes, http.SseHub.Memory(http.SseHubConfig {}), site.Http } {
-            let srv: http.TestServer = http.TestServer.new()?
-            let page = srv.get("/")
-            assert page.status == 200 && (page.header("etag") ?? "").len() == 18
-            assert srv.get("/api/notes").body_text()? == "[]"
-            let json: str = "application/json"
-            let add = srv.call(http.TestReq.post("/api/notes").header("content-type", json).body_text("{\"text\":\"buy milk\"}"))
-            assert add.status == 200
-            assert add.body_text()? == "[\"buy milk\"]"
-            let bad = srv.call(http.TestReq.post("/api/notes").header("content-type", json).body_text("{\"text\":\"\"}"))
-            assert bad.status == 400
-            let feed = srv.get("/api/events")
-            assert feed.status == 200
-            assert feed.header("content-type") == .Some("text/event-stream")
+            provide { pressure.Streaming } {
+                let srv: http.TestServer = http.TestServer.new()?
+                let page = srv.get("/")
+                assert page.status == 200 && (page.header("etag") ?? "").len() == 18
+                assert srv.get("/api/notes").body_text()? == "[]"
+                let json: str = "application/json"
+                let add = srv.call(http.TestReq.post("/api/notes").header("content-type", json).body_text("{\"text\":\"buy milk\"}"))
+                assert add.status == 200
+                assert add.body_text()? == "[\"buy milk\"]"
+                let bad = srv.call(http.TestReq.post("/api/notes").header("content-type", json).body_text("{\"text\":\"\"}"))
+                assert bad.status == 400
+                let feed = srv.get("/api/events")
+                assert feed.status == 200
+                assert feed.header("content-type") == .Some("text/event-stream")
+                let more = srv.call(http.TestReq.post("/api/notes").header("content-type", json).body_text("{\"text\":\"walk the dog\"}"))
+                assert more.status == 200
+                let export = srv.get("/api/notes.txt")
+                assert export.header("content-type") == .Some("text/plain; charset=utf-8")
+                assert export.body_text()? == "1. buy milk\n2. walk the dog\n"
+            }
         }
         let saved: std.bytes.Bytes = std.sys.Fs.read_regular_bounded("notes.txt", 1024)?
-        assert std.bytes.to_str(saved.view_of())? == "buy milk"
+        assert std.bytes.to_str(saved.view_of())? == "buy milk\nwalk the dog"
     }
 }

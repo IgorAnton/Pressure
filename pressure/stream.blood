@@ -1,0 +1,308 @@
+/// Streamed (chunked) response bodies. [[Engine.stream]] registers a start handler and a step
+/// handler, both ordinary pure handlers. The start handler calls [[Ctx.stream]] to begin; the
+/// step handler then produces one chunk per call, carrying its position from call to call in a
+/// cursor string:
+///
+/// ```blood
+/// fn start(mut c: pressure.Ctx<State>, _s: State) { c.stream("text/plain", "1") }
+/// fn step(mut c: pressure.Ctx<State>, _s: State) {
+///     let n: u64 = std.num.parse_u64(c.cursor()) ?? 1
+///     c.write("line $n\n")
+///     if n == 1000 { c.end_stream() } else { c.set_cursor("${n + 1}") }
+/// }
+/// ```
+///
+/// [[serve_stream]] runs them. Steps run only while the client keeps reading (the socket's send
+/// queue paces them), so a slow client never makes the server buffer the whole body. Each step
+/// runs through the Exchange as a `CONNECT` request to the stream's path, like WebSocket messages,
+/// so it gets the group's middleware, the path params, the query and the state.
+namespace pressure
+
+/// [[Outcome.stream]]: the handlers did not touch the stream (a start handler then answers
+/// normally; a step handler goes on to the next step).
+pub const STREAM_NONE: u8 = 0u8
+/// [[Outcome.stream]]: there are more chunks.
+pub const STREAM_MORE: u8 = 1u8
+/// [[Outcome.stream]]: this was the last chunk.
+pub const STREAM_END: u8 = 2u8
+/// [[Outcome.stream]]: nothing is ready yet; ask again on the next turn.
+pub const STREAM_WAIT: u8 = 3u8
+
+/// Starts a streamed body from a start handler: answers `200` with a chunked body of
+/// `content_type`, whose first chunk is what the handlers wrote. The step handler then runs with
+/// [[Ctx.cursor]] set to `cursor`.
+pub fn Ctx.stream<S>(mut c: Ctx<S>, content_type: str, cursor: str) {
+    std.text.clear(mut c.content_type)
+    c.content_type.push(content_type)
+    c.stream = STREAM_MORE
+    c.cursor = .Some(cursor.clone())
+}
+
+/// Where the previous call left off: in a step handler, the cursor the start handler or the
+/// previous step set (after [[Ctx.set_cursor]], the new one).
+pub fn Ctx.cursor<S>(c: Ctx<S>) -> str {
+    match c.cursor {
+        .Some(s) => s.clone(),
+        .None => c.body_text(),
+    }
+}
+
+/// Sets the cursor the next step receives.
+pub fn Ctx.set_cursor<S>(mut c: Ctx<S>, cursor: str) {
+    c.cursor = .Some(cursor.clone())
+}
+
+/// The number of this step, from `1` (in a step handler; `0` in the start handler).
+pub fn Ctx.step<S>(c: Ctx<S>) -> u64 {
+    if !(c.req.head.method is .Connect) { return 0 }
+    std.num.parse_u64(c.header(STREAM_STEP_HEADER) ?? "") ?? 0
+}
+
+/// Ends the stream after this chunk.
+pub fn Ctx.end_stream<S>(mut c: Ctx<S>) {
+    c.stream = STREAM_END
+}
+
+/// Sends this chunk (possibly empty) and asks for the next step on the server's next turn, a
+/// few milliseconds later, rather than as soon as the client can take more: for streams that
+/// wait on something, such as a file another program is writing.
+pub fn Ctx.wait_stream<S>(mut c: Ctx<S>) {
+    c.stream = STREAM_WAIT
+}
+
+priv const STREAM_STATE: str = "X-Pressure-Stream"
+priv const STREAM_TARGET: str = "X-Pressure-Stream-Target"
+priv const STREAM_CURSOR: str = "X-Pressure-Stream-Cursor"
+priv const STREAM_FIRST: str = "X-Pressure-Stream-First"
+priv const STREAM_STEP_HEADER: str = "X-Pressure-Step"
+
+priv fn stream_state_name(state: u8) -> str {
+    if state == STREAM_END { "end" } else if state == STREAM_WAIT { "wait" } else { "more" }
+}
+
+priv fn stream_state_of(name: str) -> u8 {
+    if name == "end" { STREAM_END } else if name == "wait" { STREAM_WAIT } else { STREAM_MORE }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The two kinds of stream requests, as App.respond_exchange answers them.
+
+/// Answers the request that opens a stream: runs the start handlers, and returns a pulled body
+/// if they called [[Ctx.stream]] (with the stream's state in private headers [[WsWrap]] removes),
+/// or their normal response if not.
+pub fn App.stream_start<S>(app: App<S>, mut req: http.Request) -> http.Outcome needs { std.sys.Stdio, std.sys.Clock, Effects, http.SseHub } {
+    let started: u64 = std.sys.Clock.now()
+    let tstart: u64 = req.head.target.off.to_u64()
+    let tend: u64 = std.num.min(span_end(req.head.target), req.rx.len())
+    let target: str = if tstart < tend { std.bytes.to_str(req.rx.view_of()[tstart..tend]) ?? "/" } else { "/" }
+    let method: http.Method = req.head.method
+    let out: Outcome = app.run_effects(mut req)
+    let Outcome { req: done, status, bufs: used, pubs, stream, cursor, .. } = move out
+    let logs: Vec<str> = std.mem.take(mut used.logs)
+    let path: str = std.bytes.to_str(done.path()) ?? ""
+    req = move done
+    for p in pubs { let _ = http.SseHub.publish(p.0, p.1) }
+    if status != 200u16 || stream == STREAM_NONE {
+        let resp: http.Response = app.response_from(status, move used)
+        app.log_request(method, path, resp.status, started, logs)
+        return .Reply(resp)
+    }
+    let head: http.ResponseHead = http.ResponseHead.new(200)
+    set_stream_header(mut head, "Content-Type", if used.content_type.is_empty() { "application/octet-stream" } else { used.content_type })
+    for line in used.headers.split("\r\n") {
+        let at: u64 = line.find(": ") ?? continue
+        let name: str = line[..at].clone()
+        let value: str = line[at + 2..].clone()
+        set_stream_header(mut head, name, value)
+    }
+    if !app.options.server_header.is_empty() { set_stream_header(mut head, "Server", app.options.server_header) }
+    add_private(mut head, STREAM_STATE, stream_state_name(stream))
+    add_private(mut head, STREAM_TARGET, std.enc.hex_str(std.bytes.of_str(target)))
+    add_private(mut head, STREAM_CURSOR, std.enc.hex_str(std.bytes.of_str(cursor ?? "")))
+    add_private(mut head, STREAM_FIRST, std.enc.hex_str(used.body.view_of()))
+    app.log_request(method, path, 200u16, started, logs)
+    .Pull { head, flight: http.FlightId.new((req.route_id + 1u32).to_u64()) }
+}
+
+/// Answers one step of a stream: runs the step handlers and returns their chunk, with the next
+/// cursor and whether the stream goes on, for [[WsWrap]].
+pub fn App.stream_step<S>(app: App<S>, mut req: http.Request) -> http.Outcome needs { std.sys.Stdio, Effects, http.SseHub } {
+    let out: Outcome = app.run_effects(mut req)
+    let Outcome { req: done, status, bufs: used, pubs, stream, cursor, .. } = move out
+    req = move done
+    for line in used.logs { std.sys.Stdio.eprintln(line) }
+    for p in pubs { let _ = http.SseHub.publish(p.0, p.1) }
+    let resp: http.Response = http.Response.bytes(status, used.body.view_of().to_vec())
+    resp = resp.with_added_header(STREAM_STATE, stream_state_name(stream))
+    if cursor is .Some(next) { resp = resp.with_added_header(STREAM_CURSOR, std.enc.hex_str(std.bytes.of_str(next))) }
+    .Reply(resp)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Streams in flight, kept by WsWrap between pulls.
+
+/// One stream in flight.
+pub struct StreamRun {
+    /// The request target the stream started with.
+    pub target: str,
+    /// The step handler's route id.
+    pub route: u32,
+    /// The path params, as (offset from the path's start, length).
+    pub params: Vec<(u32, u32)>,
+    /// What the next step receives as [[Ctx.cursor]].
+    pub cursor: str,
+    /// The next step's number; `0` while the start handler's chunk is still unsent.
+    pub step: u64,
+    /// The start handler's chunk.
+    pub first: Vec<u8>,
+    /// What the start handler asked for after its chunk.
+    pub state: u8,
+}
+
+/// Where [[WsWrap]] keeps the streams in flight, by request id.
+pub service Streams {
+    fn start(request_id: u64, run: StreamRun);
+    fn take(request_id: u64) -> Option<StreamRun>;
+    fn forget(request_id: u64);
+    fn active() -> u64;
+    /// Notes that a stream produced a chunk and has more.
+    fn produced();
+    /// Whether any stream produced a chunk since the last call: the loop then turns again
+    /// without sleeping, since `http` pulls a bounded number of chunks per turn.
+    fn take_produced() -> bool;
+}
+
+priv struct StreamsState {
+    runs: Map<u64, StreamRun> = Map.new(),
+    produced: bool = false,
+}
+
+priv fn streams_new() -> std.sync.Mutex<StreamsState> {
+    std.sync.Mutex.new(StreamsState {})
+}
+
+/// The in-memory [[Streams]] [[serve_stream]] provides.
+pub layer pressure.Streams.Memory: Streams {
+    let st: std.sync.Mutex<StreamsState> = streams_new()
+    fn start(request_id: u64, run: StreamRun) {
+        std.sync.Mutex.with<StreamsState, ()>(st, |mut s: StreamsState| {
+            let _ = s.runs.put(request_id, run.clone())
+        })
+    }
+    fn take(request_id: u64) -> Option<StreamRun> {
+        std.sync.Mutex.with<StreamsState, Option<StreamRun>>(st, |mut s: StreamsState| -> Option<StreamRun> {
+            s.runs.remove(request_id)
+        })
+    }
+    fn forget(request_id: u64) {
+        std.sync.Mutex.with<StreamsState, ()>(st, |mut s: StreamsState| {
+            let _ = s.runs.remove(request_id)
+        })
+    }
+    fn active() -> u64 {
+        std.sync.Mutex.with<StreamsState, u64>(st, |mut s: StreamsState| -> u64 { s.runs.len() })
+    }
+    fn produced() {
+        std.sync.Mutex.with<StreamsState, ()>(st, |mut s: StreamsState| { s.produced = true })
+    }
+    fn take_produced() -> bool {
+        std.sync.Mutex.with<StreamsState, bool>(st, |mut s: StreamsState| -> bool {
+            let was: bool = s.produced
+            s.produced = false
+            was
+        })
+    }
+}
+
+/// Takes a stream's state out of the private headers of `head`, which [[App.stream_start]]
+/// added, removing them. `None` when `head` is not a Pressure stream.
+priv fn take_stream_run(mut head: http.ResponseHead, req: http.Request, route: u32) -> Option<StreamRun> {
+    let .Some(state) = head.headers.get(STREAM_STATE) else { return .None }
+    let run: StreamRun = StreamRun {
+        target: hex_text(head.headers.get(STREAM_TARGET) ?? ""),
+        route,
+        params: [],
+        cursor: hex_text(head.headers.get(STREAM_CURSOR) ?? ""),
+        step: 0,
+        first: std.enc.hex_decode_vec(head.headers.get(STREAM_FIRST) ?? "") ?? [],
+        state: stream_state_of(state),
+    }
+    head.headers.remove(STREAM_STATE)
+    head.headers.remove(STREAM_TARGET)
+    head.headers.remove(STREAM_CURSOR)
+    head.headers.remove(STREAM_FIRST)
+    let path_off: u64 = path_offset(req.head)
+    for i in 0..req.param_count.to_u64() {
+        let sp: std.bytes.Span = req.params[i]
+        let rel: u64 = if sp.off.to_u64() >= path_off { sp.off.to_u64() - path_off } else { 0 }
+        run.params.push((rel.to_u32(), sp.len))
+    }
+    .Some(run)
+}
+
+/// How many bytes one pull gathers from consecutive steps before handing them to `http`.
+priv const STREAM_BATCH_BYTES: u64 = 16 * 1024
+/// How many steps one pull runs at most.
+priv const STREAM_BATCH_STEPS: u64 = 64
+
+/// Produces the next stretch of `run` into `out`: the start handler's chunk, then steps back to
+/// back until they gather [[STREAM_BATCH_BYTES]], run [[STREAM_BATCH_STEPS]] times, end or wait.
+/// Small chunks so leave as one write instead of one each.
+priv fn stream_pull(meta: http.RequestMeta, mut run: StreamRun, mut out: std.bytes.Bytes) -> http.PullStep needs { http.Exchange } {
+    if run.step == 0 {
+        out.push_bytes(run.first)
+        run.first = []
+        run.step = 1
+        if run.state == STREAM_END { return .Done }
+        if run.state == STREAM_WAIT { return .Wait }
+    }
+    for _ in 0..STREAM_BATCH_STEPS {
+        let state: u8 = stream_step(meta, mut run, mut out)
+        if state == STREAM_END { return .Done }
+        if state == STREAM_NONE { return .Abort }
+        if state == STREAM_WAIT { return .Wait }
+        if out.len() >= STREAM_BATCH_BYTES { break }
+    }
+    // An empty "more" would count against http's empty-pull limit: wait a turn instead.
+    if out.len() == 0 { .Wait } else { .More }
+}
+
+/// Runs the next step of `run`, appending its chunk to `out`. Returns [[STREAM_MORE]],
+/// [[STREAM_END]] or [[STREAM_WAIT]], or [[STREAM_NONE]] when the step failed.
+priv fn stream_step(meta: http.RequestMeta, mut run: StreamRun, mut out: std.bytes.Bytes) -> u8 needs { http.Exchange } {
+    let step: str = "${run.step}"
+    let .Some(req) = internal_wire(run.target, STREAM_STEP_HEADER, step, std.bytes.of_str(run.cursor)) else { return STREAM_NONE }
+    let path_off: u64 = path_offset(req.head)
+    for i in 0..run.params.len() {
+        if i >= 16 { break }
+        let p: (u32, u32) = run.params[i]
+        req.params[i] = std.bytes.Span { off: (path_off + p.0.to_u64()).to_u32(), len: p.1 }
+    }
+    req.param_count = run.params.len().to_u8()
+    req.route_id = run.route
+    req.match_status = 200u16
+    let step_meta: http.RequestMeta = http.RequestMeta {
+        request_id: meta.request_id,
+        start_ns: meta.start_ns,
+        conn_id: meta.conn_id,
+        route_id: run.route,
+        match_status: 200u16,
+        body_plan: .Buffer { max_bytes: .None },
+        trace: .None,
+        cancelled: false,
+    }
+    match http.Exchange.handle(step_meta, mut req, .Buffered) {
+        .Reply(resp) => {
+            if resp.status != 200u16 { return STREAM_NONE }
+            match resp.body {
+                .Bytes(b) => out.push_bytes(b),
+                .Text(t) => out.push_str(t),
+                _ => (),
+            }
+            if resp.header(STREAM_CURSOR) is .Some(next) { run.cursor = hex_text(next) }
+            run.step += 1
+            stream_state_of(resp.header(STREAM_STATE) ?? "")
+        },
+        _ => STREAM_NONE,
+    }
+}

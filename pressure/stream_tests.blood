@@ -1,0 +1,74 @@
+namespace pressure.stream_tests
+
+@derive(Copy)
+pub struct State {
+    pub limit: u64,
+}
+
+/// Counts from 1 to the `:n` path param, one line per step.
+priv fn count(mut c: pressure.Ctx<State>, s: State) {
+    let n: u64 = std.num.parse_u64(c.param("n")) ?? 0
+    if n == 0 || n > s.limit { return c.abort_with_status(400) }
+    c.write("counting to $n\n")
+    c.stream("text/plain; charset=utf-8", "1")
+}
+
+priv fn count_step(mut c: pressure.Ctx<State>, _s: State) {
+    let i: u64 = std.num.parse_u64(c.cursor()) ?? 0
+    let n: u64 = std.num.parse_u64(c.param("n")) ?? 0
+    c.write("$i of $n (step ${c.step()})\n")
+    if i >= n { return c.end_stream() }
+    c.set_cursor("${i + 1}")
+}
+
+/// A bigger body: 16 steps of 16 KiB.
+priv fn big(mut c: pressure.Ctx<State>, _s: State) { c.stream("application/octet-stream", "") }
+
+priv fn big_step(mut c: pressure.Ctx<State>, _s: State) {
+    let chunk: str = std.text.repeat("x", 16 * 1024)
+    c.write(chunk)
+    if c.step() == 16 { c.end_stream() }
+}
+
+priv fn site() -> pressure.App<State> fails { pressure.BuildError } {
+    let e = pressure.Engine.new(State { limit: 1000 })
+    e.use(pressure.secure_headers<State>())
+    e.stream("/count/:n", count, count_step)
+    e.stream("/big", big, big_step)
+    e.build()?
+}
+
+layer pressure.stream_tests.Ex: http.Exchange needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, pressure.Effects, http.SseHub } fails { pressure.BuildError } {
+    let a: pressure.App<State> = site()?
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { a.register(mut b)? }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        a.respond_exchange(meta, mut req)
+    }
+}
+
+test "a stream route runs its step handler until it ends" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, pressure.Effects.None, http.SseHub.Memory(http.SseHubConfig {}), pressure.stream_tests.Ex } {
+        provide { pressure.Streaming } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let res = srv.get("/count/3")
+            assert res.status == 200
+            assert res.header("content-type") == .Some("text/plain; charset=utf-8")
+            assert res.header("x-frame-options") == .Some("DENY")
+            assert res.header("x-pressure-stream") == .None
+            assert res.header("x-pressure-stream-cursor") == .None
+            assert res.body_text()? == "counting to 3\n1 of 3 (step 1)\n2 of 3 (step 2)\n3 of 3 (step 3)\n"
+            assert pressure.Streams.active() == 0
+            // A start handler that does not call stream answers normally.
+            assert srv.get("/count/0").status == 400
+            let big = srv.get("/big")
+            assert big.status == 200
+            assert big.body_text()?.len() == 16 * 16 * 1024
+            assert pressure.Streams.active() == 0
+        }
+    }
+}
+
+test "streams need serve_stream" {
+    let s = pressure.Shard.new(site()?)
+    assert s.call(.Get, "/count/3").status == 500
+}

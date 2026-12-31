@@ -51,6 +51,8 @@ pub fn App.respond_exchange<S>(app: App<S>, meta: http.RequestMeta, mut req: htt
     let kind: u8 = if req.match_status == 200u16 && req.route_id.to_u64() < app.kinds.len() { app.kinds[req.route_id.to_u64()] } else { KIND_PLAIN }
     if kind == KIND_WS { return app.ws_accept(meta, mut req) }
     if kind == KIND_WS_MESSAGE { return app.ws_message(mut req) }
+    if kind == KIND_STREAM { return app.stream_start(mut req) }
+    if kind == KIND_STREAM_STEP { return app.stream_step(mut req) }
     let is_stream: bool = kind == KIND_SSE
     if !is_stream {
         let parts: (http.Response, Vec<(str, http.SseFrame)>) = app.respond_parts(mut req)
@@ -119,15 +121,19 @@ pub fn serve_stream_until(config: Config, stop: std.sync.Atomic<bool>) needs { h
     defer http.SseHub.release_reactor(rid)
     defer reactor.close_sockets(sockets)
     let date: http.DateCache = http.DateCache.new()
-    provide { http.WorkerLane.None, http.PipeLane.None, pressure.WsInbox.Memory, pressure.WsWrap } {
+    provide { http.WorkerLane.None, http.PipeLane.None, pressure.WsInbox.Memory, pressure.Streams.Memory, pressure.WsWrap } {
         let ws: WsSockets = WsSockets.open()?
+        // Whether a stream produced a chunk last turn, and so likely has more right away.
+        let hot: bool = false
         while !reactor.is_drained() && !std.tasks.scope_cancelled() {
             let before_ms: u64 = std.sys.Clock.now() / 1_000_000
-            // Open WebSockets are polled between reactor turns, so cap the wait to keep them responsive.
-            let cap: u64 = if ws.count() > 0 { WS_TURN_CAP_MS } else { TURN_CAP_MS }
+            // Open WebSockets are polled between reactor turns, so cap the wait to keep them
+            // responsive; a stream with more to send turns again without waiting.
+            let cap: u64 = if hot { 0 } else if ws.count() > 0 || pressure.Streams.active() > 0 { WS_TURN_CAP_MS } else { TURN_CAP_MS }
             reactor.wait_until(before_ms, .Some(cap))?
             let now: http.Now = date.now()
             reactor.dispatch_exchange_sockets(sockets, router, session, now)?
+            hot = pressure.Streams.take_produced()
             ws.adopt(router)
             ws.poll(router)
             ws.deliver()

@@ -81,7 +81,7 @@ jobs:
           kill -INT "$pid"
           wait "$pid"
 
-      - name: Live feed smoke test
+      - name: Live feed and streamed export smoke test
         working-directory: examples/site
         run: |
           set -euo pipefail
@@ -93,5 +93,8 @@ jobs:
           sleep 3
           cat feed.txt
           grep -q 'data: \["from ci"\]' feed.txt
+          curl -fs http://127.0.0.1:8080/api/notes.txt > export.txt
+          cat export.txt
+          grep -q '^1. from ci$' export.txt
           kill -INT "$pid"
           wait "$pid"

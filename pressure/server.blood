@@ -105,7 +105,7 @@ pub fn Shard.serve<S>(mut h: Shard<S>, req: http.WireRequest, rx: [u8], date: [u
     if routed is .Found { kind, .. } && kind >= KIND_WS {
         let bufs: Buffers = Buffers.new()
         bufs.content_type.push("text/plain; charset=utf-8")
-        bufs.body.push_str("500 this WebSocket route needs pressure.serve_stream")
+        bufs.body.push_str("500 this route needs pressure.serve_stream")
         write_out(mut tx, 500u16, bufs, date, close, false, h.app.options.server_header)
         return
     }

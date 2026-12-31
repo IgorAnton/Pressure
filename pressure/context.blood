@@ -38,6 +38,8 @@ pub struct Ctx<S> {
     priv frames: Vec<http.SseFrame> = [],
     priv pubs: Vec<(str, http.SseFrame)> = [],
     priv ws_close: bool = false,
+    priv stream: u8 = 0u8,
+    priv cursor: Option<str> = .None,
 }
 
 /// Buffers a `Ctx` borrows for one request and hands back afterwards, so the next request can
@@ -88,6 +90,10 @@ pub struct Outcome {
     pub pubs: Vec<(str, http.SseFrame)>,
     /// Whether [[Ctx.ws_close]] asked to close the WebSocket.
     pub ws_close: bool,
+    /// For stream routes: [[STREAM_NONE]], [[STREAM_MORE]], [[STREAM_END]] or [[STREAM_WAIT]].
+    pub stream: u8,
+    /// The cursor [[Ctx.stream]] or [[Ctx.set_cursor]] set, if any.
+    pub cursor: Option<str>,
 }
 
 /// Builds the context for `req` that will run `chain[0..len]`. Takes the pooled buffers in
@@ -113,8 +119,8 @@ pub fn Ctx.open<S>(move req: http.Request, chain: [fn(mut Ctx<S>, S); 16], len: 
 /// Ends the request, returning the request, the response status and the buffers holding the
 /// response.
 pub fn Ctx.finish<S>(move c: Ctx<S>) -> Outcome {
-    let Ctx { req, status, content_type, headers, body, keys, full_path, errors, logs, file, needs_io, subs, frames, pubs, ws_close, .. } = move c
-    Outcome { req, status, bufs: Buffers { body, headers, content_type, full_path, keys, errors, logs }, file, needs_io, subs, frames, pubs, ws_close }
+    let Ctx { req, status, content_type, headers, body, keys, full_path, errors, logs, file, needs_io, subs, frames, pubs, ws_close, stream, cursor, .. } = move c
+    Outcome { req, status, bufs: Buffers { body, headers, content_type, full_path, keys, errors, logs }, file, needs_io, subs, frames, pubs, ws_close, stream, cursor }
 }
 
 // ---------------------------------------------------------------------------------------------
