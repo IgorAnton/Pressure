@@ -49,9 +49,14 @@ layer chat.Ex: http.Exchange needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, p
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
     try {
-        provide { std.sys.Host, pressure.Effects.None, http.SseHub.Memory(http.SseHubConfig {}), chat.Ex } {
-            std.sys.Stdio.eprintln("chat on http://127.0.0.1:8080 (add #room to the URL for another room)")
-            pressure.serve_stream(pressure.Config { port: 8080 })?
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, pressure.Effects.None, http.SseHub.Memory(http.SseHubConfig {}), pressure.Peers.Udp } {
+            provide { pressure.Fanout, chat.Ex } {
+                if std.sys.Env.var(pressure.WORKER_ENV) is .None {
+                    std.sys.Stdio.eprintln("chat on http://127.0.0.1:8080 (add #room to the URL for another room)")
+                }
+                // One process per core; a message reaches its room on every one.
+                pressure.serve_processes(pressure.Config { port: 8080 })?
+            }
         }
         0
     } catch {

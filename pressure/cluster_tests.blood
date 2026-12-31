@@ -1,0 +1,43 @@
+namespace pressure.cluster_tests
+
+priv const PEER_PORT: u16 = 18491u16
+
+priv fn send_one(frame: http.SseFrame) needs { pressure.Peers } fails { std.sys.IoError } {
+    pressure.Peers.attach(0, 2, PEER_PORT)?
+    pressure.Peers.forward("room:a", frame)
+}
+
+test "events cross between processes over loopback UDP" {
+    provide { std.sys.Host } {
+        provide { pressure.Peers.Udp } {
+            // This instance plays worker 1; the inner one, worker 0.
+            pressure.Peers.attach(1, 2, PEER_PORT)?
+            assert pressure.Peers.take().len() == 0
+            provide { pressure.Peers.Udp } {
+                send_one(http.SseFrame { event: "msg", id: "7", data: "hello: 1\n2" })?
+            }
+            let got: Vec<(str, http.SseFrame)> = []
+            // Loopback delivers at once; retry briefly in case the kernel is slower.
+            for _ in 0..100_000 {
+                for ev in pressure.Peers.take() { got.push(ev.clone()) }
+                if got.len() > 0 { break }
+            }
+            assert got.len() == 1
+            assert got[0].0 == "room:a"
+            assert got[0].1.event == "msg" && got[0].1.id == "7" && got[0].1.data == "hello: 1\n2"
+            assert !pressure.Peers.listening()
+            pressure.Peers.track(http.ConnId { slot: 1u32, gen: 1u32 }, true)
+            assert pressure.Peers.listening()
+        }
+    }
+}
+
+test "a single process never forwards" {
+    provide { std.sys.Host, pressure.Peers.Udp } {
+        pressure.Peers.attach(0, 1, PEER_PORT)?
+        pressure.Peers.forward("t", http.SseFrame { event: "", id: "", data: "x" })
+        assert pressure.Peers.take().len() == 0
+        pressure.Peers.track(http.ConnId { slot: 1u32, gen: 1u32 }, true)
+        assert !pressure.Peers.listening()
+    }
+}

@@ -98,3 +98,16 @@ jobs:
           grep -q '^1. from ci$' export.txt
           kill -INT "$pid"
           wait "$pid"
+
+      - name: Multi-process chat smoke test
+        working-directory: examples/chat
+        run: |
+          set -euo pipefail
+          ../../chat & pid=$!
+          for i in $(seq 1 50); do curl -fs http://127.0.0.1:8080/ >/dev/null && break; sleep 0.1; done
+          echo "server processes: $(pgrep -f -c 'chat$')"
+          python3 ../../.github/scripts/ws_clients.py
+          kill -INT "$pid"
+          wait "$pid"
+          sleep 0.5
+          test "$(pgrep -f -c 'chat$' || true)" = "0"

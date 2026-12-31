@@ -105,12 +105,51 @@ pub fn serve_stream(config: Config) needs { http.Exchange, http.SseHub, std.sys.
 /// Like [[serve_stream]], and also drains once `stop` becomes `true` (set it from another task,
 /// for example in a test).
 pub fn serve_stream_until(config: Config, stop: std.sync.Atomic<bool>) needs { http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
-    let router: http.Router = http.compile_exchange()?
     let listener: std.os.Fd = http.listen_on(config.addr, config.port)?
     defer { std.sys.Net.close(move listener) ?? () }
+    provide { pressure.Peers.None } {
+        serve_signalled(listener, config, stop)?
+    }
+}
+
+/// Tells the serve loop to drain: on Ctrl-C or SIGTERM.
+priv service Stopper {
+    fn stopping() -> bool;
+}
+
+priv fn open_shutdown_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Signals.open([.Int, .Term])?
+}
+
+priv fn close_shutdown_signals(move signals: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    signals.close() ?? ()
+}
+
+priv layer pressure.Stopper.OnSignals: Stopper needs { std.sys.Signals } fails { std.sys.IoError } {
+    let signals: std.sys.SignalWatcher = open_shutdown_signals()?
+    defer close_shutdown_signals(move signals)
+    fn stopping() -> bool {
+        match try std.sys.Signals.wait(signals, .Some(0u64)) {
+            .Ok(got) => got is .Some(_),
+            .Err(_) => true,
+        }
+    }
+}
+
+/// Serves `listener` until Ctrl-C or SIGTERM (then drains), `stop` or task cancellation: the
+/// loop of [[serve_stream]] and of each [[serve_processes]] worker.
+priv fn serve_signalled(listener: std.os.Fd, config: Config, stop: std.sync.Atomic<bool>) needs { http.Exchange, http.SseHub, Peers, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    provide { pressure.Stopper.OnSignals } {
+        serve_stream_core(listener, config, stop)?
+    }
+}
+
+/// The serve loop: serves `listener` until the task scope is cancelled, or drains once `stop` is
+/// set or the [[Stopper]] says so. With [[Peers]] linking other processes, it checks for their
+/// events every few milliseconds while it has subscribers.
+priv fn serve_stream_core(listener: std.os.Fd, config: Config, stop: std.sync.Atomic<bool>) needs { http.Exchange, http.SseHub, Peers, Stopper, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    let router: http.Router = http.compile_exchange()?
     std.sys.Net.set_nonblocking(listener, true)?
-    let signals: std.sys.SignalWatcher = std.sys.Signals.open([.Int, .Term])?
-    defer signals.close() ?? ()
     let raw: i32 = listener.borrow().raw_fd()
     let sockets: http.SocketTransport = http.SocketTransport { listener: raw }
     let max_conns: u64 = if config.max_conns == 0 { DEFAULT_MAX_CONNS } else { config.max_conns }
@@ -129,16 +168,18 @@ pub fn serve_stream_until(config: Config, stop: std.sync.Atomic<bool>) needs { h
             let before_ms: u64 = std.sys.Clock.now() / 1_000_000
             // Open WebSockets are polled between reactor turns, so cap the wait to keep them
             // responsive; a stream with more to send turns again without waiting.
-            let cap: u64 = if hot { 0 } else if ws.count() > 0 || pressure.Streams.active() > 0 { WS_TURN_CAP_MS } else { TURN_CAP_MS }
+            let cap: u64 = if hot { 0 } else if ws.count() > 0 || pressure.Streams.active() > 0 || Peers.listening() { WS_TURN_CAP_MS } else { TURN_CAP_MS }
             reactor.wait_until(before_ms, .Some(cap))?
             let now: http.Now = date.now()
             reactor.dispatch_exchange_sockets(sockets, router, session, now)?
             hot = pressure.Streams.take_produced()
             ws.adopt(router)
             ws.poll(router)
+            // Events other processes published, added to this hub without forwarding them back.
+            relay_peer_events()
             ws.deliver()
             http.flush_sse_hub_sockets(mut reactor, sockets, now.ms)
-            if !reactor.is_draining() && (stop.load(.Acquire) || std.sys.Signals.wait(signals, .Some(0u64))? is .Some(_)) {
+            if !reactor.is_draining() && (stop.load(.Acquire) || Stopper.stopping()) {
                 ws.close_all()
                 reactor.begin_drain_sockets(sockets, now.ms, config.drain_ms)
             }
@@ -154,4 +195,14 @@ priv fn set_stream_header(mut head: http.ResponseHead, name: str, value: str) ne
     let _ = head.headers.set(name, value) catch {
         err => std.sys.Stdio.eprintln("pressure: dropped header $name on an SSE stream: ${err}"),
     }
+}
+
+/// Publishes what other processes sent ([[Peers.take]]) to this process's hub, without
+/// forwarding it again.
+priv fn relay_peer_events() needs { http.SseHub, Peers } {
+    let events: Vec<(str, http.SseFrame)> = Peers.take()
+    if events.is_empty() { return }
+    Peers.relaying(true)
+    for ev in events { let _ = http.SseHub.publish(ev.0, ev.1) }
+    Peers.relaying(false)
 }

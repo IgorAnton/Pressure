@@ -1,0 +1,315 @@
+/// Effects, SSE, WebSockets and streams on every core, one process per core. Blood keeps an
+/// `http.Exchange` on the thread that provides it, so [[serve_processes]] runs a copy of the
+/// program per core instead: each process has its own `SO_REUSEPORT` listener, reactor, SSE hub
+/// and app, and [[Peers]] forwards every `publish` to the other processes over loopback UDP, so
+/// it reaches subscribers everywhere:
+///
+/// ```blood
+/// provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, site.Notes, http.SseHub.Memory(http.SseHubConfig {}), pressure.Peers.Udp } {
+///     provide { pressure.Fanout, site.Http } {
+///         pressure.serve_processes(pressure.Config { port: 8080 })?
+///     }
+/// }
+/// ```
+///
+/// [[Fanout]] sits between the hub and the Exchange layer: it forwards what this process
+/// publishes and adds what the others publish. Memory is per process, so keep shared state in
+/// files or a database, not in layer state. Ctrl-C (or SIGTERM to the first process) drains them
+/// all. On Windows, which has no `SO_REUSEPORT`, it runs one process.
+namespace pressure
+
+/// The environment variable that tells a process which worker it is.
+pub const WORKER_ENV: str = "PRESSURE_WORKER"
+/// The environment variable that tells a worker process how many workers there are.
+pub const WORKERS_ENV: str = "PRESSURE_WORKERS"
+
+/// The largest event forwarded between processes (one UDP datagram); bigger ones reach only
+/// this process's subscribers.
+pub const PEER_MAX_EVENT: u64 = 60_000
+
+/// Forwards published events between the processes of one server.
+pub shareable service Peers {
+    /// Joins as worker `worker` of `workers`, using UDP port `port + worker` on 127.0.0.1.
+    fn attach(worker: u64, workers: u64, port: u16) fails { std.sys.IoError };
+    /// Sends `frame` on `topic` to the other workers.
+    fn forward(topic: str, frame: http.SseFrame);
+    /// Takes the events the other workers sent.
+    fn take() -> Vec<(str, http.SseFrame)>;
+    /// Notes that connection `conn` subscribed (`true`) or left every topic (`false`).
+    fn track(conn: http.ConnId, subscribed: bool);
+    /// Whether this worker has subscribers and other workers, so it should check for their
+    /// events often.
+    fn listening() -> bool;
+    /// While `on`, [[Fanout]] publishes without forwarding: for events another worker sent.
+    fn relaying(on: bool);
+    /// Whether [[Peers.relaying]] is on.
+    fn is_relaying() -> bool;
+}
+
+/// No other processes: what [[serve_stream]] runs with.
+pub layer pressure.Peers.None: Peers {
+    fn attach(_worker: u64, _workers: u64, _port: u16) fails { std.sys.IoError } {}
+    fn forward(_topic: str, _frame: http.SseFrame) {}
+    fn take() -> Vec<(str, http.SseFrame)> { [] }
+    fn track(_conn: http.ConnId, _subscribed: bool) {}
+    fn listening() -> bool { false }
+    fn relaying(_on: bool) {}
+    fn is_relaying() -> bool { false }
+}
+
+priv struct UdpPeers {
+    sock: Option<std.os.Fd> = .None,
+    worker: u64 = 0,
+    workers: u64 = 1,
+    port: u16 = 0,
+    subscribed: Map<u64, bool> = Map.new(),
+    dropped: u64 = 0,
+    relaying: bool = false,
+}
+
+priv fn udp_peers_new() -> std.sync.Mutex<UdpPeers> {
+    std.sync.Mutex.new(UdpPeers {})
+}
+
+priv fn udp_peers_close(move state: std.sync.Mutex<UdpPeers>) needs { std.sys.Net } {
+    let UdpPeers { sock, .. } = std.sync.Mutex.into_inner<UdpPeers>(move state)
+    match move sock {
+        .Some(fd) => std.sys.Net.close(move fd) ?? (),
+        .None => (),
+    }
+}
+
+priv fn loopback(port: u16) -> std.sys.SocketAddr {
+    .V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port }
+}
+
+/// Opens worker `worker`'s nonblocking UDP socket on 127.0.0.1:`port + worker`.
+priv fn open_peer_socket(worker: u64, port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.socket(.V4, .Datagram)?
+    let bound: Result<(), std.sys.IoError> = try {
+        std.sys.Net.bind(fd, loopback(port + worker.to_u16()))?
+        std.sys.Net.set_nonblocking(fd, true)?
+    }
+    if bound is .Err(e) {
+        std.sys.Net.close(move fd) ?? ()
+        fail e
+    }
+    fd
+}
+
+/// Events between processes over loopback UDP: provide it around [[serve_processes]] (and
+/// [[Fanout]]). It does nothing until [[serve_processes]] attaches it.
+pub layer pressure.Peers.Udp: Peers needs { std.sys.Net } {
+    let st: std.sync.Mutex<UdpPeers> = udp_peers_new()
+    defer udp_peers_close(move st)
+    fn attach(worker: u64, workers: u64, port: u16) fails { std.sys.IoError } {
+        if workers < 2 { return }
+        let fd: std.os.Fd = open_peer_socket(worker, port)?
+        let old: Option<std.os.Fd> = std.sync.Mutex.with<UdpPeers, Option<std.os.Fd>>(st, |mut s: UdpPeers| -> Option<std.os.Fd> {
+            s.worker = worker
+            s.workers = workers
+            s.port = port
+            std.mem.replace(mut s.sock, .Some(fd))
+        })
+        match move old {
+            .Some(prev) => std.sys.Net.close(move prev) ?? (),
+            .None => (),
+        }
+    }
+    fn forward(topic: str, frame: http.SseFrame) {
+        let packet: std.bytes.Bytes = encode_event(topic, frame)
+        std.sync.Mutex.with<UdpPeers, ()>(st, |mut s: UdpPeers| {
+            if s.sock is .None { return }
+            if packet.len() > PEER_MAX_EVENT {
+                s.dropped += 1
+                return
+            }
+            for w in 0..s.workers {
+                if w == s.worker { continue }
+                let sent: Result<u64, std.sys.IoError> = match s.sock {
+                    .Some(fd) => try std.sys.Net.send_to(fd, loopback(s.port + w.to_u16()), packet.view_of()),
+                    .None => .Ok(0),
+                }
+                // A full socket buffer, or a worker that is not up yet, loses the event.
+                if sent is .Err(_) { s.dropped += 1 }
+            }
+        })
+    }
+    fn take() -> Vec<(str, http.SseFrame)> {
+        std.sync.Mutex.with<UdpPeers, Vec<(str, http.SseFrame)>>(st, |mut s: UdpPeers| -> Vec<(str, http.SseFrame)> {
+            let out: Vec<(str, http.SseFrame)> = []
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PEER_MAX_EVENT + 1)
+            loop {
+                buf.clear()
+                let got: Result<std.sys.DatagramInfo, std.sys.IoError> = match s.sock {
+                    .Some(fd) => try std.sys.Net.recv_from(fd, mut buf, PEER_MAX_EVENT + 1),
+                    .None => return out,
+                }
+                match got {
+                    .Ok(_) => {
+                        if decode_event(buf.view_of()) is .Some(ev) { out.push(ev) } else { s.dropped += 1 }
+                    },
+                    .Err(std.sys.IoError { kind: .WouldBlock, .. }) => return out,
+                    .Err(_) => {
+                        s.dropped += 1
+                        return out
+                    },
+                }
+            }
+        })
+    }
+    fn track(conn: http.ConnId, subscribed: bool) {
+        std.sync.Mutex.with<UdpPeers, ()>(st, |mut s: UdpPeers| {
+            if subscribed { let _ = s.subscribed.put(conn.raw(), true) } else { let _ = s.subscribed.remove(conn.raw()) }
+        })
+    }
+    fn listening() -> bool {
+        std.sync.Mutex.with<UdpPeers, bool>(st, |mut s: UdpPeers| -> bool { s.sock is .Some(_) && s.subscribed.len() > 0 })
+    }
+    fn relaying(on: bool) {
+        std.sync.Mutex.with<UdpPeers, ()>(st, |mut s: UdpPeers| { s.relaying = on })
+    }
+    fn is_relaying() -> bool {
+        std.sync.Mutex.with<UdpPeers, bool>(st, |mut s: UdpPeers| -> bool { s.relaying })
+    }
+}
+
+/// `<len>:<topic><len>:<event><len>:<id><data>`
+priv fn encode_event(topic: str, frame: http.SseFrame) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(topic.len() + frame.event.len() + frame.id.len() + frame.data.len() + 32)
+    for part in [topic.clone(), frame.event.clone(), frame.id.clone()] {
+        b.push_u64(part.len())
+        b.push_byte(':')
+        b.push_str(part)
+    }
+    b.push_str(frame.data)
+    b
+}
+
+priv fn decode_event(bytes: [u8]) -> Option<(str, http.SseFrame)> {
+    let at: u64 = 0
+    let parts: Vec<str> = []
+    for _ in 0..3 {
+        let colon: u64 = at
+        while colon < bytes.len() && bytes[colon] != ':' { colon += 1 }
+        if colon >= bytes.len() { return .None }
+        let n: u64 = std.num.parse_u64(std.bytes.to_str(bytes[at..colon]) ?? "") ?? return .None
+        let start: u64 = colon + 1
+        if start + n > bytes.len() { return .None }
+        parts.push(std.bytes.to_str(bytes[start..start + n]) ?? return .None)
+        at = start + n
+    }
+    let data: str = std.bytes.to_str(bytes[at..]) ?? return .None
+    .Some((parts[0].clone(), http.SseFrame { event: parts[1].clone(), id: parts[2].clone(), data }))
+}
+
+/// The SSE hub of one process, linked to the others through [[Peers]]: provide it inside the
+/// `http.SseHub` and around the Exchange layer.
+pub layer pressure.Fanout: http.SseHub needs { http.SseHub, Peers } {
+    fn is_active() -> bool { http.SseHub.is_active() }
+    fn subscribe(conn: http.ConnId, topic: str) -> bool {
+        let ok: bool = http.SseHub.subscribe(conn, topic)
+        if ok { Peers.track(conn, true) }
+        ok
+    }
+    fn unsubscribe(conn: http.ConnId, topic: str) { http.SseHub.unsubscribe(conn, topic) }
+    fn unsubscribe_all(conn: http.ConnId) {
+        Peers.track(conn, false)
+        http.SseHub.unsubscribe_all(conn)
+    }
+    fn publish(topic: str, frame: http.SseFrame) -> u64 {
+        if !Peers.is_relaying() { Peers.forward(topic, frame) }
+        http.SseHub.publish(topic, frame)
+    }
+    fn push_to(conn: http.ConnId, frame: http.SseFrame) -> bool { http.SseHub.push_to(conn, frame) }
+    fn drain_pending() -> Vec<http.SseDelivery> {
+        http.SseHub.drain_pending()
+    }
+    fn subscriber_count(topic: str) -> u64 { http.SseHub.subscriber_count(topic) }
+    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool { http.SseHub.claim_reactor(reactor_id, move wake) }
+    fn release_reactor(reactor_id: u64) { http.SseHub.release_reactor(reactor_id) }
+}
+
+/// [[serve_stream]] on every core: run as `main`'s server, it starts [[worker_count]]` - 1`
+/// more copies of this program (same arguments, plus [[WORKER_ENV]] in their environment), and
+/// serves as the first worker itself. Every process listens on `config.port` with
+/// `SO_REUSEPORT`; worker `i` also takes UDP port `config.port + i` on 127.0.0.1 for
+/// [[Peers.Udp]]. Returns once every process has drained.
+pub fn serve_processes(config: Config) needs { http.Exchange, http.SseHub, Peers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Env } fails { std.sys.IoError, http.RouteConflict } {
+    let never: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    if std.sys.Env.var(WORKER_ENV) is .Some(w) {
+        // A worker the first process started.
+        let worker: u64 = std.num.parse_u64(w) ?? 0
+        let workers: u64 = std.num.parse_u64(std.sys.Env.var(WORKERS_ENV) ?? "") ?? 1
+        Peers.attach(worker, workers, config.port)?
+        return serve_reuseport(config, never)?
+    }
+    let n: u64 = worker_count(config)
+    if n < 2 {
+        let listener: std.os.Fd = http.listen_on(config.addr, config.port)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        return serve_signalled(listener, config, never)?
+    }
+    Peers.attach(0, n, config.port)?
+    let kids: Vec<std.sys.IoChild> = start_workers(n)?
+    defer stop_workers(move kids)
+    serve_reuseport(config, never)?
+}
+
+/// Serves `config` on a fresh `SO_REUSEPORT` listener until Ctrl-C or SIGTERM.
+priv fn serve_reuseport(config: Config, stop: std.sync.Atomic<bool>) needs { http.Exchange, http.SseHub, Peers, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    let listener: std.os.Fd = http.listen_reuseport_on(config.addr, config.port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    serve_signalled(listener, config, stop)?
+}
+
+/// Starts workers `1..n`: this program again, with its arguments and environment plus
+/// [[WORKER_ENV]] and [[WORKERS_ENV]], sharing this terminal's output.
+priv fn start_workers(n: u64) -> Vec<std.sys.IoChild> needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let program: str = std.sys.Process.self_path()?
+    let args: Vec<str> = []
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(a) {
+        args.push(a)
+        i += 1
+    }
+    let env: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() {
+        let key: str = std.bytes.to_str(e.key.view_of()) ?? continue
+        if key == WORKER_ENV || key == WORKERS_ENV { continue }
+        let value: str = std.bytes.to_str(e.value.view_of()) ?? continue
+        env.push("$key=$value")
+    }
+    let kids: Vec<std.sys.IoChild> = []
+    for w in 1..n {
+        let cmd: std.sys.Command = std.sys.command(program)
+        cmd.args = args.clone()
+        let mine: Vec<str> = env.clone()
+        mine.push("$WORKER_ENV=$w")
+        mine.push("$WORKERS_ENV=$n")
+        cmd.env = .Some(mine)
+        let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true, detached: false })
+        match move started {
+            .Ok(kid) => kids.push(kid),
+            .Err(e) => {
+                stop_workers(move kids)
+                fail e
+            },
+        }
+    }
+    kids
+}
+
+/// Asks every worker to drain (SIGTERM) and waits for it to exit.
+priv fn stop_workers(move kids: Vec<std.sys.IoChild>) needs { std.sys.Process } {
+    for k in kids {
+        let pid: u32 = k.pid()
+        if pid != 0 { std.sys.Process.kill(pid.to_u64(), 15) ?? () }
+    }
+    for k in move kids {
+        let pid: u32 = k.pid()
+        let waited: Result<std.sys.Exit, std.sys.IoError> = try k.wait()
+        // Could not wait on it: make sure it is gone.
+        if waited is .Err(_) && pid != 0 { std.sys.Process.kill(pid.to_u64(), 9) ?? () }
+    }
+}

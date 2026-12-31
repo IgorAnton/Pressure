@@ -150,6 +150,28 @@ provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
 }
 ```
 
+- **`pressure.serve_processes(config)`** is `serve_stream` on every core, for apps that use
+  effects, SSE, WebSockets or streams. It runs one process per core: the first starts the
+  others (copies of the same program), and all share the port through `SO_REUSEPORT`. Each
+  process has its own reactor, hub and app, and a `publish` in any of them reaches the
+  subscribers in all of them, forwarded over loopback UDP. Ctrl-C, or SIGTERM to the first
+  process, drains them all (see `examples/chat`):
+
+```blood
+provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, pressure.Effects.None,
+          http.SseHub.Memory(http.SseHubConfig {}), pressure.Peers.Udp } {
+    provide { pressure.Fanout, chat.Ex } {               // Fanout links the hubs
+        pressure.serve_processes(pressure.Config { port: 8080 })?
+    }
+}
+```
+
+  Why processes and not threads: Blood keeps an `http.Exchange` on the thread that provides
+  it. What that means for an app: memory is per process, so keep shared state in files or a
+  database rather than in layer state. Worker `i` also binds UDP port `config.port + i` on
+  127.0.0.1, and events over 60 KB reach only their own process. On WSL2 with 20 cores, 20
+  processes idle at about 3 MB each and stop within 0.3 s of Ctrl-C.
+
 `pressure.Config` also carries the `http` connection limits: max body and head size, header
 count, idle, read and write timeouts, and requests per keep-alive connection.
 
@@ -324,7 +346,7 @@ pressure/          the library: engine, context, router glue, server, adapter, m
 examples/hello     a small JSON + HTML app        blood build hello.main -o hello.exe
 examples/multicore one worker per CPU             blood build multicore.main -o multicore.exe
 examples/site      static files, effects, live SSE feed, streamed export   blood build site.main -o site.exe, run in examples/site
-examples/chat      WebSocket chat rooms             blood build chat.main -o chat.exe, run in examples/chat
+examples/chat      WebSocket chat rooms, one process per core   blood build chat.main -o chat.exe, run in examples/chat
 examples/bench     benchmarks + zero-allocation tests   blood bench examples/bench
 examples/loadgen   a keep-alive load generator    loadgen <port> <path> <conns> <reqs-per-conn>
 ```
@@ -336,9 +358,9 @@ examples/loadgen   a keep-alive load generator    loadgen <port> <path> <conns> 
 - Panic recovery. A Blood trap ends the process by design, so use recoverable failures in
   handlers instead of `v[i]` on untrusted input.
 - Multi-core serving on Windows, which has no `SO_REUSEPORT` load balancing.
-- Effects, SSE and WebSockets on the multi-core runtime: `serve_io` and `serve_stream` run one
-  reactor. While WebSockets or streams are open, `serve_stream` wakes every 5 ms to poll them.
-  Static files and pure routes scale across cores with `run_worker`.
+- Restarting a worker process that crashes: `serve_processes` doesn't supervise yet.
+- While WebSockets or streams are open (or, with `serve_processes`, while a process has
+  subscribers), the serve loop wakes every 5 ms to poll them.
 
 ## License
 
