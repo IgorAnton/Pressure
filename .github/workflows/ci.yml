@@ -53,7 +53,10 @@ jobs:
           key: blood-${{ matrix.asset }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
 
       - run: blood --version
-      - run: blood pkg lock --frozen
+      - name: Fetch packages and check package.lock is current
+        run: |
+          blood pkg fetch
+          blood pkg lock --frozen
       - run: blood test
       - name: Lint
         run: |
