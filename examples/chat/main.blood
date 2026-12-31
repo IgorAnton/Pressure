@@ -64,6 +64,10 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
             std.sys.Stdio.eprintln("server error: ${kind} ${path}")
             1
         },
+        pressure.WorkersFailed { crashes } => {
+            std.sys.Stdio.eprintln("server stopped: workers crashed $crashes times in a minute")
+            1
+        },
         _ => {
             std.sys.Stdio.eprintln("could not start: check the routes and ./public")
             1

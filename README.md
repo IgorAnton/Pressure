@@ -151,11 +151,14 @@ provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
 ```
 
 - **`pressure.serve_processes(config)`** is `serve_stream` on every core, for apps that use
-  effects, SSE, WebSockets or streams. It runs one process per core: the first starts the
-  others (copies of the same program), and all share the port through `SO_REUSEPORT`. Each
-  process has its own reactor, hub and app, and a `publish` in any of them reaches the
-  subscribers in all of them, forwarded over loopback UDP. Ctrl-C, or SIGTERM to the first
-  process, drains them all (see `examples/chat`):
+  effects, SSE, WebSockets or streams. It runs one worker process per core under a small
+  supervisor (the first process, which runs no handlers, so a crash in one can't take it
+  down). The supervisor starts the workers (copies of the same program), restarts any that
+  crash, and stops the server with `pressure.WorkersFailed` after more than 10 crashes in a
+  minute. The workers share the port through `SO_REUSEPORT`. Each has its own reactor, hub
+  and app, and a `publish` in any of them reaches the subscribers in all of them, forwarded
+  over loopback UDP. Ctrl-C, or SIGTERM to the supervisor, drains them all (see
+  `examples/chat`):
 
 ```blood
 provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, pressure.Effects.None,
@@ -358,7 +361,6 @@ examples/loadgen   a keep-alive load generator    loadgen <port> <path> <conns> 
 - Panic recovery. A Blood trap ends the process by design, so use recoverable failures in
   handlers instead of `v[i]` on untrusted input.
 - Multi-core serving on Windows, which has no `SO_REUSEPORT` load balancing.
-- Restarting a worker process that crashes: `serve_processes` doesn't supervise yet.
 - While WebSockets or streams are open (or, with `serve_processes`, while a process has
   subscribers), the serve loop wakes every 5 ms to poll them.
 

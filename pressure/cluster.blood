@@ -230,19 +230,36 @@ pub layer pressure.Fanout: http.SseHub needs { http.SseHub, Peers } {
     fn release_reactor(reactor_id: u64) { http.SseHub.release_reactor(reactor_id) }
 }
 
-/// [[serve_stream]] on every core: run as `main`'s server, it starts [[worker_count]]` - 1`
-/// more copies of this program (same arguments, plus [[WORKER_ENV]] in their environment), and
-/// serves as the first worker itself. Every process listens on `config.port` with
-/// `SO_REUSEPORT`; worker `i` also takes UDP port `config.port + i` on 127.0.0.1 for
-/// [[Peers.Udp]]. Returns once every process has drained.
-pub fn serve_processes(config: Config) needs { http.Exchange, http.SseHub, Peers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Env } fails { std.sys.IoError, http.RouteConflict } {
+/// How many times workers may crash within [[RESTART_WINDOW_MS]] before [[serve_processes]]
+/// gives up and stops the server (a crash loop).
+pub const MAX_RESTARTS: u64 = 10
+/// The window [[MAX_RESTARTS]] counts crashes in.
+pub const RESTART_WINDOW_MS: u64 = 60_000
+
+/// [[serve_processes]] stopped because workers kept crashing, or one could not be restarted.
+@derive(Copy, Show)
+pub struct WorkersFailed {
+    /// Crashes within [[RESTART_WINDOW_MS]] when it stopped.
+    pub crashes: u64,
+}
+
+/// [[serve_stream]] on every core. Run as `main`'s server, it becomes a supervisor that serves
+/// nothing itself: it starts [[worker_count]] copies of this program (same arguments, plus
+/// [[WORKER_ENV]] in their environment), restarts any that exits or crashes, and on Ctrl-C or
+/// SIGTERM drains them all. More than [[MAX_RESTARTS]] crashes within [[RESTART_WINDOW_MS]] stop
+/// the server with an error. Every worker listens on `config.port` with `SO_REUSEPORT`; worker
+/// `i` also takes UDP port `config.port + i` on 127.0.0.1 for [[Peers.Udp]]. With one worker
+/// (always on Windows) it serves in this process instead.
+pub fn serve_processes(config: Config) needs { http.Exchange, http.SseHub, Peers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict, WorkersFailed } {
     let never: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     if std.sys.Env.var(WORKER_ENV) is .Some(w) {
-        // A worker the first process started.
+        // A worker the supervisor started.
         let worker: u64 = std.num.parse_u64(w) ?? 0
         let workers: u64 = std.num.parse_u64(std.sys.Env.var(WORKERS_ENV) ?? "") ?? 1
         Peers.attach(worker, workers, config.port)?
-        return serve_reuseport(config, never)?
+        let listener: std.os.Fd = http.listen_reuseport_on(config.addr, config.port)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        return serve_signalled(listener, config, never)?
     }
     let n: u64 = worker_count(config)
     if n < 2 {
@@ -250,22 +267,19 @@ pub fn serve_processes(config: Config) needs { http.Exchange, http.SseHub, Peers
         defer { std.sys.Net.close(move listener) ?? () }
         return serve_signalled(listener, config, never)?
     }
-    Peers.attach(0, n, config.port)?
-    let kids: Vec<std.sys.IoChild> = start_workers(n)?
-    defer stop_workers(move kids)
-    serve_reuseport(config, never)?
+    supervise(n)?
 }
 
-/// Serves `config` on a fresh `SO_REUSEPORT` listener until Ctrl-C or SIGTERM.
-priv fn serve_reuseport(config: Config, stop: std.sync.Atomic<bool>) needs { http.Exchange, http.SseHub, Peers, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
-    let listener: std.os.Fd = http.listen_reuseport_on(config.addr, config.port)?
-    defer { std.sys.Net.close(move listener) ?? () }
-    serve_signalled(listener, config, stop)?
+/// How to start a worker: this program, its arguments, and its environment without
+/// [[WORKER_ENV]] and [[WORKERS_ENV]].
+priv struct WorkerSpawn {
+    program: str,
+    args: Vec<str>,
+    env: Vec<str>,
+    workers: u64,
 }
 
-/// Starts workers `1..n`: this program again, with its arguments and environment plus
-/// [[WORKER_ENV]] and [[WORKERS_ENV]], sharing this terminal's output.
-priv fn start_workers(n: u64) -> Vec<std.sys.IoChild> needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+priv fn worker_spawn(workers: u64) -> WorkerSpawn needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let program: str = std.sys.Process.self_path()?
     let args: Vec<str> = []
     let i: u64 = 0
@@ -280,16 +294,37 @@ priv fn start_workers(n: u64) -> Vec<std.sys.IoChild> needs { std.sys.Process, s
         let value: str = std.bytes.to_str(e.value.view_of()) ?? continue
         env.push("$key=$value")
     }
+    WorkerSpawn { program, args, env, workers }
+}
+
+/// Starts worker `w`, sharing this terminal's output.
+priv fn start_worker(spawn: WorkerSpawn, w: u64) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command(spawn.program)
+    cmd.args = spawn.args.clone()
+    let env: Vec<str> = spawn.env.clone()
+    env.push("$WORKER_ENV=$w")
+    env.push("$WORKERS_ENV=${spawn.workers}")
+    cmd.env = .Some(env)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true, detached: false })?
+}
+
+priv fn exit_text(e: std.sys.Exit) -> str {
+    match e {
+        .Code { code } => "exit code $code",
+        .Signal { number } => "signal $number",
+        .Unknown => "an unknown status",
+    }
+}
+
+/// The supervisor: starts workers `0..n`, restarts the ones that end, and stops them all on
+/// Ctrl-C, SIGTERM or a crash loop.
+priv fn supervise(n: u64) needs { std.sys.Process, std.sys.Env, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, WorkersFailed } {
+    let spawn: WorkerSpawn = worker_spawn(n)?
+    let signals: std.sys.SignalWatcher = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
     let kids: Vec<std.sys.IoChild> = []
-    for w in 1..n {
-        let cmd: std.sys.Command = std.sys.command(program)
-        cmd.args = args.clone()
-        let mine: Vec<str> = env.clone()
-        mine.push("$WORKER_ENV=$w")
-        mine.push("$WORKERS_ENV=$n")
-        cmd.env = .Some(mine)
-        let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true, detached: false })
-        match move started {
+    for w in 0..n {
+        match move try start_worker(spawn, w) {
             .Ok(kid) => kids.push(kid),
             .Err(e) => {
                 stop_workers(move kids)
@@ -297,7 +332,49 @@ priv fn start_workers(n: u64) -> Vec<std.sys.IoChild> needs { std.sys.Process, s
             },
         }
     }
-    kids
+    let crashes: Vec<u64> = []
+    let stopping: bool = false
+    let gave_up: bool = false
+    while !stopping {
+        if signalled(signals, 100_000_000u64) { break }
+        for w in 0..kids.len() {
+            let ended: Option<std.sys.Exit> = kids[w].try_wait() ?? .None
+            let .Some(exit) = ended else { continue }
+            // A worker that ends on Ctrl-C is not a crash: the signal reaches this process too.
+            if signalled(signals, 0u64) {
+                stopping = true
+                break
+            }
+            let now: u64 = std.sys.Clock.now() / 1_000_000
+            crashes = [t for t in crashes if now - t < RESTART_WINDOW_MS]
+            crashes.push(now)
+            if crashes.len() > MAX_RESTARTS {
+                std.sys.Stdio.eprintln("pressure: workers crashed ${crashes.len()} times within ${RESTART_WINDOW_MS / 1000} s; stopping")
+                gave_up = true
+                stopping = true
+                break
+            }
+            std.sys.Stdio.eprintln("pressure: worker $w ended with ${exit_text(exit)}; restarting it")
+            match move try start_worker(spawn, w) {
+                .Ok(kid) => reap(std.mem.replace(mut kids[w], kid)),
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("pressure: could not restart worker $w: ${e}; stopping")
+                    gave_up = true
+                    stopping = true
+                    break
+                },
+            }
+        }
+    }
+    stop_workers(move kids)
+    if gave_up { fail WorkersFailed { crashes: crashes.len() } }
+}
+
+/// Collects a worker that has already ended.
+priv fn reap(move kid: std.sys.IoChild) needs { std.sys.Process } {
+    let pid: u32 = kid.pid()
+    let waited: Result<std.sys.Exit, std.sys.IoError> = try kid.wait()
+    if waited is .Err(_) && pid != 0 { std.sys.Process.kill(pid.to_u64(), 9) ?? () }
 }
 
 /// Asks every worker to drain (SIGTERM) and waits for it to exit.
@@ -306,10 +383,14 @@ priv fn stop_workers(move kids: Vec<std.sys.IoChild>) needs { std.sys.Process } 
         let pid: u32 = k.pid()
         if pid != 0 { std.sys.Process.kill(pid.to_u64(), 15) ?? () }
     }
-    for k in move kids {
-        let pid: u32 = k.pid()
-        let waited: Result<std.sys.Exit, std.sys.IoError> = try k.wait()
-        // Could not wait on it: make sure it is gone.
-        if waited is .Err(_) && pid != 0 { std.sys.Process.kill(pid.to_u64(), 9) ?? () }
+    for k in move kids { reap(move k) }
+}
+
+/// Waits up to `ns` for Ctrl-C or SIGTERM. A watcher that fails counts as a signal, so the
+/// supervisor stops its workers rather than leaving them running.
+priv fn signalled(signals: std.sys.SignalWatcher, ns: u64) -> bool needs { std.sys.Signals } {
+    match try std.sys.Signals.wait(signals, .Some(ns)) {
+        .Ok(got) => got is .Some(_),
+        .Err(_) => true,
     }
 }

@@ -107,6 +107,10 @@ jobs:
           for i in $(seq 1 50); do curl -fs http://127.0.0.1:8080/ >/dev/null && break; sleep 0.1; done
           echo "server processes: $(pgrep -f 'chat$' | wc -l)"
           python3 ../../.github/scripts/ws_clients.py
+          # A killed worker is replaced, and the chat keeps working.
+          kill -9 "$(pgrep -n -f 'chat$')"
+          sleep 1
+          python3 ../../.github/scripts/ws_clients.py
           kill -INT "$pid"
           wait "$pid"
           sleep 0.5
