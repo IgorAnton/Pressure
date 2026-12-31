@@ -105,9 +105,9 @@ jobs:
           set -euo pipefail
           ../../chat & pid=$!
           for i in $(seq 1 50); do curl -fs http://127.0.0.1:8080/ >/dev/null && break; sleep 0.1; done
-          echo "server processes: $(pgrep -f -c 'chat$')"
+          echo "server processes: $(pgrep -f 'chat$' | wc -l)"
           python3 ../../.github/scripts/ws_clients.py
           kill -INT "$pid"
           wait "$pid"
           sleep 0.5
-          test "$(pgrep -f -c 'chat$' || true)" = "0"
+          test "$(pgrep -f 'chat$' | wc -l | tr -d ' ')" = "0"
