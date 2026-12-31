@@ -143,6 +143,9 @@ pub fn App.respond_parts<S>(app: App<S>, mut req: http.Request) -> (http.Respons
     let started: u64 = std.sys.Clock.now()
     let method: http.Method = req.head.method
     let path: str = std.bytes.to_str(req.path()) ?? ""
+    if req.match_status == 200u16 && req.route_id.to_u64() < app.kinds.len() && app.kinds[req.route_id.to_u64()] >= KIND_WS {
+        return (http.Response.text(500, "500 this WebSocket route needs pressure.serve_stream"), [])
+    }
     if app.static_response(req) is .Some(r) {
         app.log_request(method, path, r.status, started, [])
         return (r, [])

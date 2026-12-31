@@ -1,0 +1,554 @@
+/// WebSockets. [[Engine.ws]] registers a handshake handler and a message handler. Both are
+/// ordinary pure handlers: the handshake one may check auth, [[Ctx.subscribe]] to topics and
+/// [[Ctx.ws_send]] a first message; the message one reads `c.body_text()` and answers with
+/// `ws_send`, [[Ctx.publish]] (which reaches WebSocket and SSE subscribers alike), `perform`,
+/// or [[Ctx.ws_close]].
+///
+/// [[serve_stream]] runs them. It wraps the `http.Exchange` layer in scope with [[WsWrap]],
+/// which takes over each upgraded socket, and polls those sockets beside the HTTP reactor. Every
+/// message runs through the Exchange as a `CONNECT` request to the handshake's path: the HTTP
+/// parser refuses `CONNECT` from the network, so only this loop can reach message handlers.
+namespace pressure
+
+/// The largest WebSocket message accepted (fragments included). Bigger ones close with `1009`.
+pub const WS_MAX_MESSAGE: u64 = 1024 * 1024
+
+/// How many unsent bytes one WebSocket may queue before it is closed as a slow consumer.
+pub const WS_MAX_QUEUED: u64 = 4 * 1024 * 1024
+
+/// Sends `text` to this WebSocket client: from a handshake handler, right after the upgrade;
+/// from a message handler, as a reply.
+pub fn Ctx.ws_send<S>(mut c: Ctx<S>, text: str) {
+    c.frames.push(http.SseFrame { event: "", id: "", data: text.clone() })
+}
+
+/// Closes this WebSocket (normal closure, `1000`) after sending any queued messages.
+pub fn Ctx.ws_close<S>(mut c: Ctx<S>) {
+    c.ws_close = true
+}
+
+// ---------------------------------------------------------------------------------------------
+// The two kinds of WebSocket requests, as App.respond_exchange answers them.
+
+/// Answers a WebSocket handshake: runs the route's handlers and upgrades with `101` unless they
+/// wrote another status. Subscriptions and first messages travel to [[WsWrap]] as private
+/// headers, which it removes before the head is sent.
+pub fn App.ws_accept<S>(app: App<S>, meta: http.RequestMeta, mut req: http.Request) -> http.Outcome needs { std.sys.Stdio, std.sys.Clock, Effects, http.SseHub } {
+    let started: u64 = std.sys.Clock.now()
+    let upgrade: str = req.header("Upgrade") ?? ""
+    let key: str = req.header("Sec-WebSocket-Key") ?? ""
+    let version: str = req.header("Sec-WebSocket-Version") ?? ""
+    if !std.text.eq_ignore_ascii_case(upgrade, "websocket") || key.is_empty() {
+        return .Reply(http.Response.text(426, "426 this route speaks WebSocket").with_added_header("Upgrade", "websocket"))
+    }
+    if version != "13" {
+        return .Reply(http.Response.text(426, "426 unsupported WebSocket version").with_added_header("Sec-WebSocket-Version", "13"))
+    }
+    let message_id: u32 = req.route_id + 1u32
+    let tstart: u64 = req.head.target.off.to_u64()
+    let tend: u64 = std.num.min(span_end(req.head.target), req.rx.len())
+    let target: str = if tstart < tend { std.bytes.to_str(req.rx.view_of()[tstart..tend]) ?? "/" } else { "/" }
+    let out: Outcome = app.run_effects(mut req)
+    let Outcome { req: done, status, bufs: used, subs, frames, pubs, .. } = move out
+    let logs: Vec<str> = std.mem.take(mut used.logs)
+    let path: str = std.bytes.to_str(done.path()) ?? ""
+    req = move done
+    for p in pubs { let _ = http.SseHub.publish(p.0, p.1) }
+    if status != 200u16 {
+        let resp: http.Response = app.response_from(status, move used)
+        app.log_request(.Get, path, resp.status, started, logs)
+        return .Reply(resp)
+    }
+    let head: http.ResponseHead = http.ResponseHead.new(101)
+    set_stream_header(mut head, "Upgrade", "websocket")
+    set_stream_header(mut head, "Connection", "Upgrade")
+    set_stream_header(mut head, "Sec-WebSocket-Accept", http.websocket_accept_key(key))
+    for line in used.headers.split("\r\n") {
+        let at: u64 = line.find(": ") ?? continue
+        let name: str = line[..at].clone()
+        let value: str = line[at + 2..].clone()
+        set_stream_header(mut head, name, value)
+    }
+    if !app.options.server_header.is_empty() { set_stream_header(mut head, "Server", app.options.server_header) }
+    add_private(mut head, WS_TARGET, std.enc.hex_str(std.bytes.of_str(target)))
+    for t in subs { add_private(mut head, WS_SUB, std.enc.hex_str(std.bytes.of_str(t))) }
+    for f in frames { add_private(mut head, WS_INIT, std.enc.hex_str(std.bytes.of_str(f.data))) }
+    app.log_request(.Get, path, 101u16, started, logs)
+    .Upgrade { head, flight: http.FlightId.new(message_id.to_u64()) }
+}
+
+/// Answers one WebSocket message: runs the message handlers, publishes their events, and
+/// returns their `ws_send` replies (length-prefixed) and close request for the socket loop.
+pub fn App.ws_message<S>(app: App<S>, mut req: http.Request) -> http.Outcome needs { std.sys.Stdio, Effects, http.SseHub } {
+    let out: Outcome = app.run_effects(mut req)
+    let Outcome { req: done, bufs: used, frames, pubs, ws_close, .. } = move out
+    req = move done
+    for line in used.logs { std.sys.Stdio.eprintln(line) }
+    for p in pubs { let _ = http.SseHub.publish(p.0, p.1) }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    for f in frames {
+        body.push_u64(f.data.len())
+        body.push_byte(':')
+        body.push_str(f.data)
+    }
+    let resp: http.Response = http.Response.bytes(200, std.bytes.Bytes.into_vec(move body))
+    if ws_close { resp = resp.with_added_header(WS_CLOSE, "1") }
+    .Reply(resp)
+}
+
+priv const WS_TARGET: str = "X-Pressure-Ws-Target"
+priv const WS_SUB: str = "X-Pressure-Ws-Sub"
+priv const WS_INIT: str = "X-Pressure-Ws-Init"
+priv const WS_CLOSE: str = "X-Pressure-Ws-Close"
+
+priv fn add_private(mut head: http.ResponseHead, name: str, value: str) needs { std.sys.Stdio } {
+    head.headers.append(name, value) catch {
+        err => std.sys.Stdio.eprintln("pressure: could not carry $name: ${err}"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Handing upgraded sockets from the Exchange to the socket loop.
+
+/// A WebSocket the Exchange upgraded, waiting for the socket loop to adopt it.
+pub struct WsAdopted {
+    pub conn: http.ConnId,
+    pub fd: i32,
+    pub buffered: Vec<u8>,
+    pub route: u32,
+    pub target: str,
+    pub subs: Vec<str>,
+    pub inits: Vec<str>,
+}
+
+priv struct WsPrepared {
+    route: u32,
+    target: str,
+    subs: Vec<str>,
+    inits: Vec<str>,
+}
+
+priv struct WsInboxState {
+    prepared: Map<u64, WsPrepared> = Map.new(),
+    adopted: Vec<WsAdopted> = [],
+}
+
+/// Where [[WsWrap]] leaves upgraded sockets for [[serve_stream]]'s socket loop.
+pub service WsInbox {
+    fn prepare(request_id: u64, route: u32, target: str, subs: Vec<str>, inits: Vec<str>);
+    fn adopt(request_id: u64, conn: http.ConnId, fd: i32, buffered: Vec<u8>) -> bool;
+    fn take() -> Vec<WsAdopted>;
+}
+
+priv fn ws_inbox_new() -> std.sync.Mutex<WsInboxState> {
+    std.sync.Mutex.new(WsInboxState {})
+}
+
+/// The in-memory [[WsInbox]] [[serve_stream]] provides.
+pub layer pressure.WsInbox.Memory: WsInbox {
+    let st: std.sync.Mutex<WsInboxState> = ws_inbox_new()
+    fn prepare(request_id: u64, route: u32, target: str, subs: Vec<str>, inits: Vec<str>) {
+        std.sync.Mutex.with<WsInboxState, ()>(st, |mut s: WsInboxState| {
+            let _ = s.prepared.put(request_id, WsPrepared { route, target: target.clone(), subs: subs.clone(), inits: inits.clone() })
+        })
+    }
+    fn adopt(request_id: u64, conn: http.ConnId, fd: i32, buffered: Vec<u8>) -> bool {
+        std.sync.Mutex.with<WsInboxState, bool>(st, |mut s: WsInboxState| -> bool {
+            let .Some(p) = s.prepared.remove(request_id) else { return false }
+            s.adopted.push(WsAdopted { conn, fd, buffered: buffered.clone(), route: p.route, target: p.target, subs: p.subs, inits: p.inits })
+            true
+        })
+    }
+    fn take() -> Vec<WsAdopted> {
+        std.sync.Mutex.with<WsInboxState, Vec<WsAdopted>>(st, |mut s: WsInboxState| -> Vec<WsAdopted> {
+            std.mem.take(mut s.adopted)
+        })
+    }
+}
+
+/// Wraps the application's `http.Exchange`: everything passes through, except that a WebSocket
+/// upgrade has its private headers removed and its socket handed to [[WsInbox]].
+pub layer pressure.WsWrap: http.Exchange needs { http.Exchange, WsInbox, std.sys.Net } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.Exchange.routes(mut b)? }
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict { http.Exchange.check_head(meta, req) }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let out: http.Outcome = http.Exchange.handle(meta, mut req, body)
+        match move out {
+            .Upgrade { head, flight } => {
+                let target: str = hex_text(head.headers.get(WS_TARGET) ?? "")
+                let subs: Vec<str> = [hex_text(v) for v in head.headers.get_all(WS_SUB)]
+                let inits: Vec<str> = [hex_text(v) for v in head.headers.get_all(WS_INIT)]
+                head.headers.remove(WS_TARGET)
+                head.headers.remove(WS_SUB)
+                head.headers.remove(WS_INIT)
+                WsInbox.prepare(meta.request_id, flight.raw().to_u32(), target, subs, inits)
+                .Upgrade { head, flight }
+            },
+            other => other,
+        }
+    }
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) { http.Exchange.on_send(meta, mut head) }
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { http.Exchange.pull(meta, flight, mut out) }
+    fn pipe_chunk(meta: http.RequestMeta, flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {
+        http.Exchange.pipe_chunk(meta, flight, chunk, done, mut out)
+    }
+    fn on_upgrade(meta: http.RequestMeta, _flight: http.FlightId, move d: http.DetachedConn) -> Option<http.DetachedConn> {
+        let buffered: Vec<u8> = d.buffered_view().to_vec()
+        let (conn, fd, _rest) = d.into_raw()
+        if !WsInbox.adopt(meta.request_id, conn, fd, buffered) {
+            std.sys.Net.close(std.os.from_raw(fd)) ?? ()
+        }
+        .None
+    }
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) { http.Exchange.on_close(meta, reason) }
+}
+
+priv fn hex_text(hex: str) -> str {
+    let bytes: Vec<u8> = std.enc.hex_decode_vec(hex) ?? []
+    std.bytes.to_str(bytes) ?? ""
+}
+
+// ---------------------------------------------------------------------------------------------
+// The socket loop.
+
+priv struct WsConn {
+    conn: http.ConnId,
+    fd: i32,
+    route: u32,
+    target: str,
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    tx_at: u64 = 0,
+    frag: std.bytes.Bytes,
+    frag_op: u8 = 0u8,
+    open: bool = true,
+    writing: bool = false,
+    closing: bool = false,
+}
+
+/// The WebSocket half of [[serve_stream]]: its own poller over upgraded sockets.
+pub struct WsSockets {
+    priv poller: std.sys.Poller,
+    priv conns: Vec<WsConn> = [],
+    priv free: Vec<u64> = [],
+    priv by_conn: Map<u64, u64> = Map.new(),
+    priv events: Vec<std.sys.PollEvent> = [],
+    priv live: u64 = 0,
+    priv next_id: u64 = 1,
+    priv stale: u64 = 0,
+}
+
+/// Opens the socket loop's poller.
+pub fn WsSockets.open() -> WsSockets needs { std.sys.Poll } fails { std.sys.IoError } {
+    WsSockets { poller: std.sys.Poll.open()? }
+}
+
+/// How many WebSockets are open.
+pub fn WsSockets.count(w: WsSockets) -> u64 { w.live }
+
+/// Adopts the sockets [[WsWrap]] handed over since the last turn.
+pub fn WsSockets.adopt(mut w: WsSockets, router: http.Router) needs { WsInbox, http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock} {
+    for a in WsInbox.take() {
+        let slot: u64 = if w.free.is_empty() { w.conns.len() } else { w.free.pop() ?? w.conns.len() }
+        let c: WsConn = WsConn {
+            conn: a.conn,
+            fd: a.fd,
+            route: a.route,
+            target: a.target.clone(),
+            rx: std.bytes.Bytes.new(),
+            tx: std.bytes.Bytes.new(),
+            frag: std.bytes.Bytes.new(),
+        }
+        c.rx.push_bytes(a.buffered)
+        if slot == w.conns.len() { w.conns.push(move c) } else { w.conns[slot] = move c }
+        let ok: bool = try { std.sys.Poll.register(mut w.poller, a.fd, std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))? } is .Ok(_)
+        if !ok {
+            close_raw(a.fd)
+            w.conns[slot].open = false
+            w.free.push(slot)
+            continue
+        }
+        w.live += 1
+        let _ = w.by_conn.put(a.conn.raw(), slot)
+        for t in a.subs { let _ = http.SseHub.subscribe(a.conn, t) }
+        for text in a.inits { w.queue_text(slot, text) }
+        w.process(slot, router)
+    }
+}
+
+/// Reads and answers every socket that is ready, without blocking.
+pub fn WsSockets.poll(mut w: WsSockets, router: http.Router) needs { http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock} {
+    if w.live == 0 { return }
+    let n: u64 = std.sys.Poll.wait(mut w.poller, mut w.events, .Some(0u64)) ?? 0
+    if n == 0 { return }
+    let ready: Vec<std.sys.PollEvent> = w.events.clone()
+    for ev in ready {
+        let slot: u64 = ev.token.raw
+        if slot >= w.conns.len() || !w.conns[slot].open { continue }
+        if ev.writable { w.flush(slot) }
+        if ev.readable || ev.hangup || ev.error {
+            if w.read(slot) { w.process(slot, router) }
+        }
+    }
+}
+
+/// Sends events published to topics this turn: WebSocket subscribers get them here, and the
+/// rest go back to the hub for the SSE streams. Call before `http.flush_sse_hub_sockets`.
+pub fn WsSockets.deliver(mut w: WsSockets) needs { http.SseHub, std.sys.Net, std.sys.Poll} {
+    if w.live == 0 { return }
+    for d in http.SseHub.drain_pending() {
+        match w.by_conn.get_cloned(d.conn.raw()) {
+            .Some(slot) => w.queue_text(slot, d.frame.data),
+            .None => { let _ = http.SseHub.push_to(d.conn, d.frame) },
+        }
+    }
+}
+
+/// Closes every WebSocket with `1001` (going away), for shutdown.
+pub fn WsSockets.close_all(mut w: WsSockets) needs { http.SseHub, std.sys.Net, std.sys.Poll } {
+    for i in 0..w.conns.len() {
+        if !w.conns[i].open { continue }
+        let frame: std.bytes.Bytes = close_frame(1001u16)
+        let _ = sock_send(w.conns[i].fd, frame, 0)
+        w.drop_conn(i)
+    }
+    std.sys.Poll.close(mut w.poller) ?? ()
+}
+
+priv fn WsSockets.read(mut w: WsSockets, slot: u64) -> bool needs { std.sys.Net, std.sys.Poll, http.SseHub } {
+    loop {
+        let before: u64 = w.conns[slot].rx.len()
+        match sock_recv(w.conns[slot].fd, mut w.conns[slot].rx, 65_536) {
+            .Ok(0) => {
+                w.drop_conn(slot)
+                return false
+            },
+            .Ok(_) => {
+                if w.conns[slot].rx.len() - before < 65_536 { return true }
+                if w.conns[slot].rx.len() > WS_MAX_MESSAGE + 16 { return true }
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => return true,
+            .Err(_) => {
+                w.drop_conn(slot)
+                return false
+            },
+        }
+    }
+}
+
+priv fn WsSockets.process(mut w: WsSockets, slot: u64, router: http.Router) needs { http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock} {
+    loop {
+        if !w.conns[slot].open || w.conns[slot].closing { return }
+        let decoded: http.WsDecoded = http.ws_decode_frame(w.conns[slot].rx.view_of(), WS_MAX_MESSAGE)
+        match move decoded {
+            .Incomplete => return,
+            .TooLarge { .. } => return w.fail(slot, 1009u16),
+            .Malformed => return w.fail(slot, 1002u16),
+            .Frame { frame, consumed } => {
+                w.conns[slot].rx.consume(consumed)
+                if !frame.masked { return w.fail(slot, 1002u16) }
+                match frame.opcode {
+                    0x1u8 | 0x2u8 => {
+                        if w.conns[slot].frag_op != 0u8 { return w.fail(slot, 1002u16) }
+                        if frame.fin {
+                            w.dispatch(slot, frame.payload, router)
+                        } else {
+                            w.conns[slot].frag_op = frame.opcode
+                            w.conns[slot].frag.push_bytes(frame.payload)
+                        }
+                    },
+                    0x0u8 => {
+                        if w.conns[slot].frag_op == 0u8 { return w.fail(slot, 1002u16) }
+                        w.conns[slot].frag.push_bytes(frame.payload)
+                        if w.conns[slot].frag.len() > WS_MAX_MESSAGE { return w.fail(slot, 1009u16) }
+                        if frame.fin {
+                            let whole: Vec<u8> = w.conns[slot].frag.view_of().to_vec()
+                            w.conns[slot].frag.clear()
+                            w.conns[slot].frag_op = 0u8
+                            w.dispatch(slot, whole, router)
+                        }
+                    },
+                    0x8u8 => {
+                        let code: u16 = if frame.payload.len() >= 2 { (frame.payload[0].to_u16() << 8) | frame.payload[1].to_u16() } else { 1000u16 }
+                        let reply: u16 = if code == 1005u16 || code == 1006u16 || code == 1015u16 || code < 1000u16 { 1000u16 } else { code }
+                        w.queue_raw(slot, close_frame(reply))
+                        w.conns[slot].closing = true
+                        w.finish_close(slot)
+                        return
+                    },
+                    0x9u8 => {
+                        let pong: std.bytes.Bytes = std.bytes.Bytes.new()
+                        http.ws_encode_frame_into(mut pong, true, 0xAu8, frame.payload, .None)
+                        w.queue_raw(slot, pong)
+                    },
+                    0xAu8 => (),
+                    _ => return w.fail(slot, 1002u16),
+                }
+            },
+        }
+    }
+}
+
+/// Runs one message through the Exchange as a `CONNECT` request to the handshake's target.
+priv fn WsSockets.dispatch(mut w: WsSockets, slot: u64, payload: [u8], router: http.Router) needs { http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock} {
+    let target: str = w.conns[slot].target.clone()
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(target.len() + payload.len() + 64)
+    rx.push_str("POST ")
+    rx.push_str(target)
+    rx.push_str(" HTTP/1.1\r\nHost: ws\r\nContent-Length: ")
+    rx.push_u64(payload.len())
+    rx.push_str("\r\n\r\n")
+    rx.push_bytes(payload)
+    let scan: u64 = 0
+    let wire: http.WireRequest = match http.next_request(rx.view_of(), mut scan, WS_MAX_MESSAGE + 4096) {
+        http.Parsed.Whole { req } => req,
+        _ => return w.fail(slot, 1011u16),
+    }
+    let req: http.Request = http.Request.from_wire(wire, move rx)
+    req.head.method = .Connect
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
+    let path_off: u64 = path_offset(req.head)
+    let found: http.MatchResult = router.match_bytes(.Connect, http.path_bytes(req.rx.view_of(), req.head), mut spans)
+    let .Found { index, param_count } = found else { return w.fail(slot, 1011u16) }
+    if index.to_u32() != w.conns[slot].route { return w.fail(slot, 1011u16) }
+    for i in 0..param_count.to_u64() {
+        let sp: http.ParamSpan = spans[i]
+        let off: u64 = if sp.len == 0u32 { path_off } else { path_off + sp.off.to_u64() }
+        req.params[i] = std.bytes.Span { off: off.to_u32(), len: sp.len }
+    }
+    req.param_count = param_count
+    req.route_id = index.to_u32()
+    req.match_status = 200u16
+    let meta: http.RequestMeta = http.RequestMeta {
+        request_id: w.next_id,
+        start_ns: std.sys.Clock.now(),
+        conn_id: w.conns[slot].conn,
+        route_id: index.to_u32(),
+        match_status: 200u16,
+        body_plan: .Buffer { max_bytes: .None },
+        trace: .None,
+        cancelled: false,
+    }
+    w.next_id += 1
+    match http.Exchange.handle(meta, mut req, .Buffered) {
+        .Reply(resp) => {
+            let body: Vec<u8> = match resp.body {
+                .Bytes(b) => b.clone(),
+                .Text(t) => std.bytes.of_str(t),
+                _ => [],
+            }
+            let at: u64 = 0
+            while at < body.len() {
+                let colon: u64 = at
+                while colon < body.len() && body[colon] != ':' { colon += 1 }
+                let n: u64 = std.num.parse_u64(std.bytes.to_str(body[at..colon]) ?? "") ?? 0
+                let start: u64 = colon + 1
+                let end: u64 = std.num.min(start + n, body.len())
+                w.queue_text(slot, std.bytes.to_str(body[start..end]) ?? "")
+                at = end
+            }
+            if resp.header(WS_CLOSE) is .Some(_) {
+                w.queue_raw(slot, close_frame(1000u16))
+                w.conns[slot].closing = true
+                w.finish_close(slot)
+            }
+        },
+        _ => w.fail(slot, 1011u16),
+    }
+}
+
+priv fn WsSockets.queue_text(mut w: WsSockets, slot: u64, text: str) needs { std.sys.Net, std.sys.Poll, http.SseHub } {
+    let frame: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut frame, true, 0x1u8, std.bytes.of_str(text), .None)
+    w.queue_raw(slot, frame)
+}
+
+priv fn WsSockets.queue_raw(mut w: WsSockets, slot: u64, bytes: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, http.SseHub } {
+    if !w.conns[slot].open { return }
+    w.conns[slot].tx.push_bytes(bytes.view_of())
+    if w.conns[slot].tx.len() - w.conns[slot].tx_at > WS_MAX_QUEUED { return w.drop_conn(slot) }
+    w.flush(slot)
+}
+
+priv fn WsSockets.flush(mut w: WsSockets, slot: u64) needs { std.sys.Net, std.sys.Poll, http.SseHub } {
+    loop {
+        let c: view WsConn = w.conns[slot]
+        if !c.open { return }
+        if c.tx_at >= c.tx.len() {
+            w.conns[slot].tx.clear()
+            w.conns[slot].tx_at = 0
+            if w.conns[slot].writing {
+                w.conns[slot].writing = false
+                let rearmed: Result<(), std.sys.IoError> = try std.sys.Poll.modify(mut w.poller, w.conns[slot].fd, std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))
+                if rearmed is .Err(_) { return w.drop_conn(slot) }
+            }
+            if w.conns[slot].closing { w.drop_conn(slot) }
+            return
+        }
+        match sock_send(w.conns[slot].fd, w.conns[slot].tx, w.conns[slot].tx_at) {
+            .Ok(n) => w.conns[slot].tx_at += n,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !w.conns[slot].writing {
+                    w.conns[slot].writing = true
+                    let both: std.sys.Interest = std.sys.Interest.of(.Readable).with(.Writable)
+                    let armed: Result<(), std.sys.IoError> = try std.sys.Poll.modify(mut w.poller, w.conns[slot].fd, std.sys.Token { raw: slot }, both)
+                    if armed is .Err(_) { return w.drop_conn(slot) }
+                }
+                return
+            },
+            .Err(_) => return w.drop_conn(slot),
+        }
+    }
+}
+
+priv fn WsSockets.finish_close(mut w: WsSockets, slot: u64) needs { std.sys.Net, std.sys.Poll, http.SseHub } {
+    if w.conns[slot].open && w.conns[slot].tx_at >= w.conns[slot].tx.len() { w.drop_conn(slot) }
+}
+
+priv fn WsSockets.fail(mut w: WsSockets, slot: u64, code: u16) needs { std.sys.Net, std.sys.Poll, http.SseHub } {
+    w.queue_raw(slot, close_frame(code))
+    w.conns[slot].closing = true
+    w.finish_close(slot)
+}
+
+priv fn WsSockets.drop_conn(mut w: WsSockets, slot: u64) needs { std.sys.Net, std.sys.Poll, http.SseHub } {
+    if !w.conns[slot].open { return }
+    w.conns[slot].open = false
+    let fd: i32 = w.conns[slot].fd
+    // Closing the descriptor below also removes it from the queue, so a failure here is only counted.
+    let dereg: Result<(), std.sys.IoError> = try std.sys.Poll.deregister(mut w.poller, fd)
+    if dereg is .Err(_) { w.stale += 1 }
+    close_raw(fd)
+    http.SseHub.unsubscribe_all(w.conns[slot].conn)
+    let _ = w.by_conn.remove(w.conns[slot].conn.raw())
+    w.conns[slot].rx = std.bytes.Bytes.new()
+    w.conns[slot].tx = std.bytes.Bytes.new()
+    w.conns[slot].frag = std.bytes.Bytes.new()
+    w.free.push(slot)
+    w.live -= 1
+}
+
+priv fn close_frame(code: u16) -> std.bytes.Bytes {
+    let payload: [u8; 2] = [(code >> 8).to_u8(), (code & 0xffu16).to_u8()]
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut out, true, 0x8u8, payload, .None)
+    out
+}
+
+priv fn sock_recv(fd: i32, mut into: std.bytes.Bytes, max: u64) -> Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(fd)
+    let r: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(f, mut into, max)
+    let _ = std.os.into_raw(move f)
+    r
+}
+
+priv fn close_raw(fd: i32) needs { std.sys.Net } {
+    std.sys.Net.close(std.os.from_raw(fd)) ?? ()
+}
+
+priv fn sock_send(fd: i32, tx: std.bytes.Bytes, at: u64) -> Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(fd)
+    let r: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(f, tx, at)
+    let _ = std.os.into_raw(move f)
+    r
+}

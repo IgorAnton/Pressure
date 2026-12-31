@@ -65,6 +65,7 @@ jobs:
           blood build multicore.main -o multicore
           blood build site.main -o site
           blood build loadgen.main -o loadgen
+          blood build chat.main -o chat
 
       - name: Smoke test
         run: |

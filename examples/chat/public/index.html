@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Pressure chat</title>
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 3rem auto; padding: 0 1rem; color: #222; }
+#log { height: 20rem; overflow-y: auto; border: 1px solid #ddd; padding: .5rem; margin-bottom: .5rem; }
+form { display: flex; gap: .5rem; }
+input { flex: 1; padding: .5rem; font: inherit; }
+button { padding: .5rem 1rem; font: inherit; }
+</style>
+</head>
+<body>
+<h1>Chat</h1>
+<div id="log"></div>
+<form id="f"><input id="t" placeholder="Say something (/quit to leave)" autocomplete="off"><button>Send</button></form>
+<script>
+const name = prompt('Your name?') || 'anon';
+const room = location.hash.slice(1) || 'lobby';
+const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+const ws = new WebSocket(`${proto}://${location.host}/ws/${encodeURIComponent(room)}?name=${encodeURIComponent(name)}`);
+const log = (text) => {
+  const p = document.createElement('div');
+  p.textContent = text;
+  document.getElementById('log').appendChild(p);
+  p.scrollIntoView();
+};
+ws.onmessage = (e) => log(e.data);
+ws.onclose = () => log('(disconnected)');
+document.getElementById('f').onsubmit = (e) => {
+  e.preventDefault();
+  const t = document.getElementById('t');
+  if (t.value.trim()) ws.send(t.value);
+  t.value = '';
+};
+</script>
+</body>
+</html>

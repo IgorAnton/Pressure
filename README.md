@@ -254,6 +254,37 @@ plain routes), so an app with live updates needs only this one server. Provide
 `pressure.Effects.None` when you have no effects layer: Blood does not fill in service defaults
 for layers. `examples/site` pushes every new note to all open tabs this way.
 
+## WebSockets
+
+```blood
+fn join(mut c: pressure.Ctx<State>, _s: State) {            // the handshake
+    if c.query("token") != .Some("secret") { return c.abort_with_status(401) }
+    c.subscribe("room:${c.param("room")}")
+    c.ws_send("welcome")
+}
+
+fn said(mut c: pressure.Ctx<State>, _s: State) {            // every message
+    let text: str = c.body_text()
+    if text == "/quit" { return c.ws_close() }
+    c.publish("room:${c.param("room")}", "msg", text)        // to everyone in the room
+}
+
+e.ws("/ws/:room", join, said)
+```
+
+Both handlers are ordinary pure handlers, with the group's middleware in front. The handshake
+one may refuse by writing a normal response (`401`, ...). The message one gets the message as
+the request body, plus the handshake's path, params and query, and answers with `ws_send`,
+`publish`, `perform` (effects work here too) or `ws_close`. Topics are shared with SSE: one
+`publish` reaches WebSocket and SSE subscribers alike.
+
+`serve_stream` runs WebSockets with no extra setup. It handles the handshake, pings, fragmented
+messages (up to 1 MiB), close codes and slow readers (closed past 4 MiB queued). Each message
+runs through your Exchange as a `CONNECT` request, which the HTTP parser refuses from the
+network, so message handlers can only be reached over a socket. `pressure.serve_stream_until
+(config, stop)` also stops when an `Atomic<bool>` turns `true`, which is handy in tests:
+`examples/chat/chat_tests.blood` runs two real clients against a real server.
+
 ## Layout
 
 ```
@@ -261,6 +292,7 @@ pressure/          the library: engine, context, router glue, server, adapter, m
 examples/hello     a small JSON + HTML app        blood build hello.main -o hello.exe
 examples/multicore one worker per CPU             blood build multicore.main -o multicore.exe
 examples/site      static files, effects, live SSE feed   blood build site.main -o site.exe, run in examples/site
+examples/chat      WebSocket chat rooms             blood build chat.main -o chat.exe, run in examples/chat
 examples/bench     benchmarks + zero-allocation tests   blood bench examples/bench
 examples/loadgen   a keep-alive load generator    loadgen <port> <path> <conns> <reqs-per-conn>
 ```
@@ -271,11 +303,11 @@ examples/loadgen   a keep-alive load generator    loadgen <port> <path> <conns> 
 
 - Panic recovery. A Blood trap ends the process by design, so use recoverable failures in
   handlers instead of `v[i]` on untrusted input.
-- WebSockets and streamed (chunked) response bodies. `http` has both, but Pressure doesn't
-  expose them yet.
+- Streamed (chunked) response bodies. `http` has them, but Pressure doesn't expose them yet.
 - Multi-core serving on Windows, which has no `SO_REUSEPORT` load balancing.
-- Effects and SSE on the multi-core runtime: `serve_io` and `serve_stream` run one reactor.
-  scale across cores with `run_worker`.
+- Effects, SSE and WebSockets on the multi-core runtime: `serve_io` and `serve_stream` run one
+  reactor. While WebSockets are open, `serve_stream` wakes every 5 ms to poll them.
+  Static files and pure routes scale across cores with `run_worker`.
 
 ## License
 

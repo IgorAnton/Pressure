@@ -45,9 +45,13 @@ pub fn publish(topic: str, event: str, data: str) -> u64 needs { http.SseHub } {
 }
 
 /// Like [[App.respond_io]], for an `http.Exchange` layer: SSE routes become live streams when
-/// their handlers subscribe, and every other route is answered as a normal reply.
+/// their handlers subscribe, WebSocket routes upgrade, and every other route is answered as a
+/// normal reply.
 pub fn App.respond_exchange<S>(app: App<S>, meta: http.RequestMeta, mut req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Effects, http.SseHub } {
-    let is_stream: bool = req.match_status == 200u16 && req.route_id.to_u64() < app.streams.len() && app.streams[req.route_id.to_u64()]
+    let kind: u8 = if req.match_status == 200u16 && req.route_id.to_u64() < app.kinds.len() { app.kinds[req.route_id.to_u64()] } else { KIND_PLAIN }
+    if kind == KIND_WS { return app.ws_accept(meta, mut req) }
+    if kind == KIND_WS_MESSAGE { return app.ws_message(mut req) }
+    let is_stream: bool = kind == KIND_SSE
     if !is_stream {
         let parts: (http.Response, Vec<(str, http.SseFrame)>) = app.respond_parts(mut req)
         for p in parts.1 { let _ = http.SseHub.publish(p.0, p.1) }
@@ -92,6 +96,13 @@ pub fn App.respond_exchange<S>(app: App<S>, meta: http.RequestMeta, mut req: htt
 /// Runs its own poll loop over `http`'s public exchange dispatch, which also works on Linux,
 /// where `http.serve_exchange_on` does not build in Blood 0.0.28.
 pub fn serve_stream(config: Config) needs { http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    let never: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    serve_stream_until(config, never)?
+}
+
+/// Like [[serve_stream]], and also drains once `stop` becomes `true` (set it from another task,
+/// for example in a test).
+pub fn serve_stream_until(config: Config, stop: std.sync.Atomic<bool>) needs { http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
     let router: http.Router = http.compile_exchange()?
     let listener: std.os.Fd = http.listen_on(config.addr, config.port)?
     defer { std.sys.Net.close(move listener) ?? () }
@@ -108,19 +119,30 @@ pub fn serve_stream(config: Config) needs { http.Exchange, http.SseHub, std.sys.
     defer http.SseHub.release_reactor(rid)
     defer reactor.close_sockets(sockets)
     let date: http.DateCache = http.DateCache.new()
-    provide { http.WorkerLane.None, http.PipeLane.None } {
+    provide { http.WorkerLane.None, http.PipeLane.None, pressure.WsInbox.Memory, pressure.WsWrap } {
+        let ws: WsSockets = WsSockets.open()?
         while !reactor.is_drained() && !std.tasks.scope_cancelled() {
             let before_ms: u64 = std.sys.Clock.now() / 1_000_000
-            reactor.wait_until(before_ms, .Some(TURN_CAP_MS))?
+            // Open WebSockets are polled between reactor turns, so cap the wait to keep them responsive.
+            let cap: u64 = if ws.count() > 0 { WS_TURN_CAP_MS } else { TURN_CAP_MS }
+            reactor.wait_until(before_ms, .Some(cap))?
             let now: http.Now = date.now()
             reactor.dispatch_exchange_sockets(sockets, router, session, now)?
+            ws.adopt(router)
+            ws.poll(router)
+            ws.deliver()
             http.flush_sse_hub_sockets(mut reactor, sockets, now.ms)
-            if !reactor.is_draining() && std.sys.Signals.wait(signals, .Some(0u64))? is .Some(_) {
+            if !reactor.is_draining() && (stop.load(.Acquire) || std.sys.Signals.wait(signals, .Some(0u64))? is .Some(_)) {
+                ws.close_all()
                 reactor.begin_drain_sockets(sockets, now.ms, config.drain_ms)
             }
         }
+        ws.close_all()
     }
 }
+
+/// The longest `serve_stream` sleeps in the HTTP reactor while WebSockets are open.
+pub const WS_TURN_CAP_MS: u64 = 5
 
 priv fn set_stream_header(mut head: http.ResponseHead, name: str, value: str) needs { std.sys.Stdio } {
     let _ = head.headers.set(name, value) catch {

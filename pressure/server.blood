@@ -60,7 +60,7 @@ impl<S> http.Handler for Shard<S> {
 
 @derive(Copy)
 priv enum Routed {
-    Found { chain: u32, params: u8 },
+    Found { chain: u32, params: u8, kind: u8 },
     WrongMethod,
     Missing,
 }
@@ -94,13 +94,20 @@ pub fn Shard.serve<S>(mut h: Shard<S>, req: http.WireRequest, rx: [u8], date: [u
     let routed: Routed = {
         let path: [u8] = http.path_bytes(rx, head)
         match h.app.router.match_bytes(head.method, path, mut spans) {
-            http.MatchResult.Found { index, param_count } => Routed.Found { chain: h.app.ids[index], params: param_count },
+            http.MatchResult.Found { index, param_count } => Routed.Found { chain: h.app.ids[index], params: param_count, kind: h.app.kinds[index] },
             http.MatchResult.WrongMethod { allow: a } => {
                 allow.push(a)
                 Routed.WrongMethod
             },
             http.MatchResult.NotFound => Routed.Missing,
         }
+    }
+    if routed is .Found { kind, .. } && kind >= KIND_WS {
+        let bufs: Buffers = Buffers.new()
+        bufs.content_type.push("text/plain; charset=utf-8")
+        bufs.body.push_str("500 this WebSocket route needs pressure.serve_stream")
+        write_out(mut tx, 500u16, bufs, date, close, false, h.app.options.server_header)
+        return
     }
     if routed is .Missing && head.method is .Get | .Head && !h.app.statics.files.is_empty() {
         let found: Option<u32> = h.app.statics.find(http.path_bytes(rx, head))

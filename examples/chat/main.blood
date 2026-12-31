@@ -1,0 +1,67 @@
+namespace chat
+
+/// The app state. Rooms are just pub/sub topics, so there is nothing to keep here.
+@derive(Copy)
+pub struct State {}
+
+priv fn topic(c: pressure.Ctx<State>) -> str { "room:${c.param("room")}" }
+
+priv fn name(c: pressure.Ctx<State>) -> str {
+    let n: str = c.default_query("name", "anon")
+    if n.is_empty() || n.len() > 32 { "anon" } else { n }
+}
+
+/// The handshake: join the room's topic, greet the newcomer and tell the others.
+priv fn join(mut c: pressure.Ctx<State>, _s: State) {
+    if c.param("room").len() > 32 { return c.abort_with_status(400) }
+    c.publish(topic(c), "msg", "${name(c)} joined")
+    c.subscribe(topic(c))
+    c.ws_send("welcome to ${c.param("room")}, ${name(c)}")
+}
+
+/// Every message: `/quit` leaves, anything else goes to the whole room.
+priv fn said(mut c: pressure.Ctx<State>, _s: State) {
+    let text: str = c.body_text()
+    if text == "/quit" {
+        c.ws_send("bye")
+        c.publish(topic(c), "msg", "${name(c)} left")
+        return c.ws_close()
+    }
+    c.publish(topic(c), "msg", "${name(c)}: $text")
+}
+
+/// The routes: the chat socket, plus the page under `public_dir`.
+pub fn app(public_dir: str) -> pressure.App<State> needs { std.sys.Fs } fails { pressure.BuildError, pressure.StaticError } {
+    let e = pressure.Engine.new(State {})
+    e.options.server_header = "pressure"
+    e.ws("/ws/:room", join, said)
+    e.static_dir("/", public_dir)?
+    e.build()?
+}
+
+layer chat.Ex: http.Exchange needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, pressure.Effects, http.SseHub } fails { pressure.BuildError, pressure.StaticError } {
+    let a: pressure.App<State> = app("public")?
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { a.register(mut b)? }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        a.respond_exchange(meta, mut req)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        provide { std.sys.Host, pressure.Effects.None, http.SseHub.Memory(http.SseHubConfig {}), chat.Ex } {
+            std.sys.Stdio.eprintln("chat on http://127.0.0.1:8080 (add #room to the URL for another room)")
+            pressure.serve_stream(pressure.Config { port: 8080 })?
+        }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("server error: ${kind} ${path}")
+            1
+        },
+        _ => {
+            std.sys.Stdio.eprintln("could not start: check the routes and ./public")
+            1
+        },
+    }
+}

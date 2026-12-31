@@ -1,0 +1,11 @@
+Package {
+    name: "chat"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "pressure", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

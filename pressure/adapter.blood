@@ -23,7 +23,7 @@ namespace pressure
 pub fn App.register<S>(app: App<S>, mut b: http.RouterBuilder) fails { http.RouteConflict } {
     for i in 0..app.defs.len() {
         let d: view (http.Method, str) = app.defs[i]
-        if app.streams[i] {
+        if app.kinds[i] == KIND_SSE || app.kinds[i] == KIND_WS {
             b.add_stream(d.0, to_router_pattern(d.1), i.to_u32())?
         } else {
             b.add(d.0, to_router_pattern(d.1), i.to_u32())?

@@ -1,0 +1,95 @@
+namespace chat
+
+priv const TEST_PORT: u16 = 18471u16
+
+priv fn next_text(mut conn: http.WsConn, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { http.WsConnError } {
+    loop {
+        match conn.next_event(deadline)? {
+            .Some(.Message(.Text(t))) => return t,
+            .Some(.Closed(_)) => return "(closed)",
+            .None => return "(timeout)",
+            _ => (),
+        }
+    }
+}
+
+priv fn talk() -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { http.WsConnError } {
+    let dl: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+    let cfg: http.WsDialConfig = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 5_000u64 }
+    let base: str = "ws://127.0.0.1:${TEST_PORT}/ws"
+    let ada: http.WsConn = dial("$base/lobby?name=ada", cfg, dl)?
+    defer ada.close(http.WsClose.normal(), 1_000u64)
+    if next_text(mut ada, dl)? != "welcome to lobby, ada" { return "ada was not welcomed" }
+    let bob: http.WsConn = http.WsConn.connect("$base/lobby?name=bob", [], .None, cfg)?
+    defer bob.close(http.WsClose.normal(), 1_000u64)
+    if next_text(mut bob, dl)? != "welcome to lobby, bob" { return "bob was not welcomed" }
+    if next_text(mut ada, dl)? != "bob joined" { return "ada did not see bob join" }
+    ada.send_text("hi bob", dl)?
+    if next_text(mut ada, dl)? != "ada: hi bob" { return "ada did not get her own message" }
+    if next_text(mut bob, dl)? != "ada: hi bob" { return "bob did not get ada's message" }
+    let big: str = "x".repeat(70_000)
+    bob.send_text(big, dl)?
+    if next_text(mut ada, dl)?.len() != 70_005 { return "a 70 KB message did not arrive whole" }
+    let _ = next_text(mut bob, dl)?
+    bob.send_text("/quit", dl)?
+    if next_text(mut bob, dl)? != "bye" { return "bob was not told bye" }
+    if next_text(mut bob, dl)? != "(closed)" { return "bob's socket stayed open" }
+    if next_text(mut ada, dl)? != "bob left" { return "ada did not see bob leave" }
+    ""
+}
+
+test "two clients chat in a room over real sockets" {
+    provide { tls.Unaudited } {
+        provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+            let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+            let result: str = scope {
+                let client: std.tasks.Task<str, std.tasks.NoError> = fork {
+
+                    let r: str = try { talk()? } catch {
+                        err => {
+                            let msg: str = "client error: "
+                            err.show(mut msg)
+                            msg
+                        },
+                    }
+                    stop.store(true, .Release)
+                    r
+                }
+                let served: str = try {
+                    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+                        std.sys.Fs.make_dir_all("public")?
+                        std.sys.write_text("public/index.html", "<h1>chat</h1>")?
+                        provide { pressure.Effects.None, http.SseHub.Memory(http.SseHubConfig {}), chat.Ex } {
+                            pressure.serve_stream_until(pressure.Config { port: TEST_PORT }, stop)?
+                        }
+                    }
+                    ""
+                } catch {
+                    std.sys.IoError { path, kind } => "server I/O error: ${kind} $path",
+                    http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => "conflicting routes",
+                    pressure.BuildError.Conflict(m) => "bad routes: $m",
+                    pressure.BuildError.ChainTooLong { .. } | pressure.BuildError.NoHandler { .. } => "bad routes",
+                    pressure.StaticError.Io(m) => "static files: $m",
+                    pressure.StaticError.TooLarge { .. } => "static files are too large",
+                }
+                stop.store(true, .Release)
+                let said: str = match std.tasks.Task.join<str, std.tasks.NoError>(move client) {
+                    .Ok(msg) => msg,
+                    .Err { .. } => "the client task failed",
+                }
+                if served.is_empty() { said } else { served }
+            }
+            assert result == ""
+        }
+    }
+}
+
+/// Connects to `url`, retrying while the server (started on the other task) is not listening yet.
+priv fn dial(url: str, cfg: http.WsDialConfig, deadline: u64) -> http.WsConn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { http.WsConnError } {
+    loop {
+        match try http.WsConn.connect(url, [], .None, cfg) {
+            .Ok(conn) => return conn,
+            .Err(err) => if std.sys.Clock.now() > deadline { fail err },
+        }
+    }
+}
