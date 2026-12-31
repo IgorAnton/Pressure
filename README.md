@@ -36,7 +36,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 Pressure needs Blood 0.0.28 and Clang 16 or newer. In your package:
 
 ```sh
-blood pkg add github:IgorAnton/Pressure@v0.1.0 --path pressure
+blood pkg add github:IgorAnton/Pressure@v0.2.0 --path pressure
 ```
 
 Blood asks you to approve what Pressure's `http` dependency may touch. Add these grants to
@@ -48,7 +48,7 @@ Package {
     deps: [
         Dep {
             name: "pressure"
-            source: .Git { url: "https://github.com/IgorAnton/Pressure", tag: "v0.1.0", path: "pressure" }
+            source: .Git { url: "https://github.com/IgorAnton/Pressure", tag: "v0.2.0", path: "pressure" }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
         }
     ]
