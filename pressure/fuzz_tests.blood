@@ -479,3 +479,69 @@ test "fuzz forwarded addresses" (seed: u64, mut t: std.Tape) { assert forwarded_
 
 @tag("fuzz")
 test "fuzz rate limits" (seed: u64, mut t: std.Tape) { assert limiter_trial(mut t) }
+
+// ---------------------------------------------------------------------------------------------
+// Signed and private cookies.
+
+priv fn fuzz_ring() -> KeyRing {
+    match KeyRing.of(Secret { key: "fuzzing key fuzzing key fuzzing key!" }) {
+        .Some(r) => r,
+        .None => fuzz_ring(),
+    }
+}
+
+/// `s` with the character at `i` (mod its length) replaced by one picked by `c`.
+priv fn mutate(s: str, i: u64, c: u64) -> str {
+    let alphabet: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_."
+    if s.is_empty() { return s.clone() }
+    let at: u64 = i % s.len()
+    let k: u64 = c % alphabet.len()
+    let ch: str = alphabet[k..k + 1].clone()
+    if s[at..at + 1] == ch { s.clone() } else { "${s[..at]}$ch${s[at + 1..]}" }
+}
+
+/// One trial of "forged cookies": random text, or a real cookie with one byte changed, is
+/// never accepted, and real ones always are.
+priv fn cookie_trial(mut t: std.Tape) -> bool {
+    let r: KeyRing = fuzz_ring()
+    let value: str = t.utf8(40)
+    let expires: u64 = if t.bool() { 0 } else { 1_000 + t.pick(1_000) }
+    let now: u64 = 500
+    let signed: str = r.sign("c", value, expires)
+    let sealed: str = (r.seal("c", std.bytes.of_str(value), expires) ?? "")
+    if r.verify("c", signed, now) != .Some(value.clone()) { return false }
+    if r.open("c", sealed, now) != .Some(std.bytes.of_str(value)) { return false }
+    let junk: str = t.ascii(80)
+    if r.verify("c", junk, now) is .Some(_) || r.open("c", junk, now) is .Some(_) { return false }
+    // Change one character of each.
+    let s2: str = mutate(signed, t.pick_any(), t.pick_any())
+    let p2: str = mutate(sealed, t.pick_any(), t.pick_any())
+    // Base64 without padding has spare bits in its last character: a change there may decode
+    // to the same bytes, which is the same cookie, not a forgery.
+    let same_s: bool = r.verify("c", s2, now) == .Some(value.clone())
+    let same_p: bool = r.open("c", p2, now) == .Some(std.bytes.of_str(value))
+    (s2 == signed || same_s || r.verify("c", s2, now) is .None) && (p2 == sealed || same_p || r.open("c", p2, now) is .None)
+}
+
+test "forged or changed cookies are never accepted" {
+    verify.property(seed: 6265, trials: 2000) { mut t => cookie_trial(mut t) }
+}
+
+/// One trial of "session data": any pairs survive encoding, and junk never traps.
+priv fn pairs_trial(mut t: std.Tape) -> bool {
+    let pairs: Vec<(str, str)> = []
+    for _ in 0..t.pick(6) { pairs.push((t.utf8(12), t.utf8(30))) }
+    let back: Vec<(str, str)> = decode_pairs(encode_pairs(pairs))
+    let _ = decode_pairs(t.bytes(120))
+    back == pairs
+}
+
+test "session data survives encoding, and junk never breaks decoding" {
+    verify.property(seed: 7235, trials: 2000) { mut t => pairs_trial(mut t) }
+}
+
+@tag("fuzz")
+test "fuzz cookies" (seed: u64, mut t: std.Tape) { assert cookie_trial(mut t) }
+
+@tag("fuzz")
+test "fuzz session data" (seed: u64, mut t: std.Tape) { assert pairs_trial(mut t) }

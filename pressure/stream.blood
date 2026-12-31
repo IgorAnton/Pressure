@@ -126,7 +126,7 @@ pub fn App.stream_start<S>(app: App<S>, mut req: http.Request) -> http.Outcome n
 
 /// Answers one step of a stream: runs the step handlers and returns their chunk, with the next
 /// cursor and whether the stream goes on, for [[WsWrap]].
-pub fn App.stream_step<S>(app: App<S>, mut req: http.Request) -> http.Outcome needs { std.sys.Stdio, Effects, http.SseHub } {
+pub fn App.stream_step<S>(app: App<S>, mut req: http.Request) -> http.Outcome needs { std.sys.Stdio, std.sys.Clock, Effects, http.SseHub } {
     let out: Outcome = app.run_effects(mut req)
     let Outcome { req: done, status, bufs: used, pubs, stream, cursor, .. } = move out
     req = move done

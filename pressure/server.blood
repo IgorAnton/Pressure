@@ -93,11 +93,18 @@ priv fn wire_end(req: http.WireRequest) -> u64 {
 /// `Connection: close` when `close`).
 pub fn Shard.serve<S>(mut h: Shard<S>, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
     let head: http.RequestHead = req.head
-    if h.app.limiter is .Some(l) {
-        if h.date.view_of() != date {
-            h.date = date.to_vec()
-            h.date_ms = date_ms(date)
+    if (h.app.limiter is .Some(_) || h.app.keyring is .Some(_)) && h.date.view_of() != date {
+        h.date = date.to_vec()
+        h.date_ms = date_ms(date)
+    }
+    if h.app.options.cross_origin_protection && !(head.method is .Get | .Head | .Options) {
+        let ok: bool = cross_origin_ok(head.method, http.request_header(req, rx, "Sec-Fetch-Site"), http.request_header(req, rx, "Origin"), http.request_header(req, rx, "Host") ?? "", h.app.options.trusted_origins)
+        if !ok {
+            http.write_response(mut tx, cross_origin_refused(), date, close, .Full)
+            return
         }
+    }
+    if h.app.limiter is .Some(l) {
         let wait: u64 = l.admit_forwarded(http.request_header(req, rx, "X-Forwarded-For"), http.request_header(req, rx, "X-Real-Ip"), h.app.options.trusted_proxies, h.date_ms)
         if wait > 0 {
             http.write_response(mut tx, too_many_requests(wait), date, close, .Full)
@@ -192,7 +199,7 @@ pub fn Shard.serve<S>(mut h: Shard<S>, req: http.WireRequest, rx: [u8], date: [u
             Ctx.open<S>(move request, ch.fns, ch.len, "", move bufs)
         },
     }
-    c.trust_proxies(h.app.options.trusted_proxies)
+    h.app.prepare(mut c, h.date_ms)
     c.next(h.app.state)
     let out: Outcome = c.finish()
     let Outcome { req: done, status, bufs: used, needs_io, .. } = move out

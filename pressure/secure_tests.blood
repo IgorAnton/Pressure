@@ -1,0 +1,283 @@
+namespace pressure.secure_tests
+
+@derive(Copy)
+pub struct State {}
+
+priv const KEY: str = "0123456789abcdef0123456789abcdef-test-key"
+priv const OLD_KEY: str = "an older key that is also at least 32 bytes long"
+
+priv fn ring(key: str, previous: str = "") -> pressure.KeyRing {
+    let got: Option<pressure.KeyRing> = pressure.KeyRing.of(pressure.Secret { key: key.clone(), previous: previous.clone() })
+    assert got is .Some(_)
+    match got {
+        .Some(r) => r,
+        .None => ring(KEY),
+    }
+}
+
+test "secrets must be long enough" {
+    assert pressure.KeyRing.of(pressure.Secret { key: "short" }) is .None
+    assert pressure.KeyRing.of(pressure.Secret { key: KEY, previous: "short" }) is .None
+    assert pressure.KeyRing.of(pressure.Secret { key: KEY }) is .Some(_)
+}
+
+test "signed values verify only untouched, for their own cookie, before they expire" {
+    let r = ring(KEY)
+    let s: str = r.sign("user", "alice", 2_000)
+    assert r.verify("user", s, 1_000) == .Some("alice")
+    assert r.verify("admin", s, 1_000) is .None
+    assert r.verify("user", s, 2_000) is .None
+    // Without a clock, values that expire are refused; ones that don't are fine.
+    assert r.verify("user", s, 0) is .None
+    assert r.verify("user", r.sign("user", "bob", 0), 0) == .Some("bob")
+    // Change the value, the expiry, or the tag.
+    let parts: Vec<str> = []
+    for p in s.split(".") { parts.push(p.clone()) }
+    assert parts.len() == 3
+    assert r.verify("user", "${pressure.secure_tests.b64("mallory")}.${parts[1]}.${parts[2]}", 1_000) is .None
+    assert r.verify("user", "${parts[0]}.9999999.${parts[2]}", 1_000) is .None
+    assert r.verify("user", "${parts[0]}.${parts[1]}.AAAA", 1_000) is .None
+    assert r.verify("user", "", 1_000) is .None
+    assert r.verify("user", "...", 1_000) is .None
+    // Another key does not verify it.
+    assert ring(OLD_KEY).verify("user", s, 1_000) is .None
+}
+
+priv fn b64(s: str) -> str { std.enc.base64_str(std.bytes.of_str(s), .UrlNoPad) }
+
+test "private values open only untouched, and hide what they hold" {
+    let r = ring(KEY)
+    let sealed: str = (r.seal("cart", std.bytes.of_str("3 apples"), 0) ?? "")
+    assert !sealed.contains("apples")
+    assert r.open("cart", sealed, 100) == .Some(std.bytes.of_str("3 apples"))
+    assert r.open("other", sealed, 100) is .None
+    // Flip one character.
+    let first: str = if sealed.starts_with("A") { "B" } else { "A" }
+    assert r.open("cart", "$first${sealed[1..]}", 100) is .None
+    assert r.open("cart", sealed[..sealed.len() - 2], 100) is .None
+    let expiring: str = (r.seal("cart", std.bytes.of_str("x"), 50) ?? "")
+    assert r.open("cart", expiring, 49) is .Some(_)
+    assert r.open("cart", expiring, 50) is .None
+}
+
+test "a rotated key still accepts what the previous one made" {
+    let old = ring(OLD_KEY)
+    let rotated = ring(KEY, OLD_KEY)
+    assert rotated.verify("user", old.sign("user", "alice", 0), 1) == .Some("alice")
+    assert rotated.open("cart", (old.seal("cart", std.bytes.of_str("x"), 0) ?? ""), 1) is .Some(_)
+    // New values use the new key.
+    assert old.verify("user", rotated.sign("user", "alice", 0), 1) is .None
+    assert ring(KEY).verify("user", rotated.sign("user", "alice", 0), 1) == .Some("alice")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Through an app.
+
+priv fn login(mut c: pressure.Ctx<State>, _s: State) {
+    let _ = c.set_signed_cookie("user", c.query("name") ?? "", 3600)
+    let _ = c.set_private_cookie("note", "secret plans")
+    c.text(200, "ok")
+}
+
+priv fn me(mut c: pressure.Ctx<State>, _s: State) {
+    c.text(200, "${c.signed_cookie("user") ?? "-"} ${c.private_cookie("note") ?? "-"}")
+}
+
+priv fn visit(mut c: pressure.Ctx<State>, _s: State) {
+    let n: u64 = std.num.parse_u64(c.session("visits") ?? "0") ?? 0
+    let _ = c.session_set("visits", "${n + 1}")
+    c.text(200, "${n + 1}")
+}
+
+priv fn logout(mut c: pressure.Ctx<State>, _s: State) {
+    c.session_clear()
+    c.text(200, "bye")
+}
+
+priv fn change(mut c: pressure.Ctx<State>, _s: State) { c.text(200, "changed") }
+
+priv fn site(secret: bool, move trusted: Vec<str>, protect: bool) -> pressure.App<State> fails { pressure.BuildError } {
+    let e = pressure.Engine.new(State {})
+    if secret { e.secret(pressure.Secret { key: KEY }) }
+    e.options.trusted_origins = trusted
+    e.options.cross_origin_protection = protect
+    e.use(pressure.hsts<State>())
+    e.get("/login", login)
+    e.get("/me", me)
+    e.get("/visit", visit)
+    e.get("/logout", logout)
+    e.post("/change", change)
+    e.build()?
+}
+
+/// The `name=value` part of a `Set-Cookie` header.
+priv fn cookie_pair(set_cookie: str) -> str {
+    let end: u64 = set_cookie.find(";") ?? set_cookie.len()
+    set_cookie[..end].clone()
+}
+
+test "a weak secret fails the build" {
+    let e = pressure.Engine.new(State {})
+    e.secret(pressure.Secret { key: "too short" })
+    let r: Result<pressure.App<State>, pressure.BuildError> = try e.build()
+    assert r is .Err(pressure.BuildError.WeakSecret)
+}
+
+test "signed and private cookies round-trip and refuse forgeries" {
+    let s = pressure.Shard.new(site(true, [], true)?)
+    let res = s.call(.Get, "/login?name=alice")
+    assert res.status == 200
+    assert res.header("strict-transport-security") == .Some("max-age=63072000; includeSubDomains")
+    let raw: str = res.headers
+    let cookies: Vec<str> = []
+    for line in raw.split("\r\n") {
+        if line.len() > 12 && std.text.eq_ignore_ascii_case(line[..12], "set-cookie: ") {
+            assert line.contains("HttpOnly") && line.contains("Secure") && line.contains("SameSite=Lax")
+            cookies.push(cookie_pair(line[12..]))
+        }
+    }
+    assert cookies.len() == 2
+    assert !cookies[1].contains("secret")
+    let both: str = "Cookie: ${cookies[0]}; ${cookies[1]}\r\n"
+    assert s.call(.Get, "/me", both).body == "alice secret plans"
+    assert s.call(.Get, "/me", "Cookie: user=alice; note=secret\r\n").body == "- -"
+    // Without a secret nothing is set or believed.
+    let plain = pressure.Shard.new(site(false, [], true)?)
+    assert plain.call(.Get, "/me", both).body == "- -"
+}
+
+test "sessions keep values across requests and end on logout" {
+    let s = pressure.Shard.new(site(true, [], true)?)
+    let first = s.call(.Get, "/visit")
+    assert first.body == "1"
+    let cookie: str = cookie_pair(first.header("set-cookie") ?? "")
+    assert cookie.starts_with("session=")
+    let second = s.call(.Get, "/visit", "Cookie: $cookie\r\n")
+    assert second.body == "2"
+    let cookie2: str = cookie_pair(second.header("set-cookie") ?? "")
+    assert s.call(.Get, "/visit", "Cookie: $cookie2\r\n").body == "3"
+    // A request that does not change the session sets no cookie.
+    assert s.call(.Get, "/me", "Cookie: $cookie2\r\n").header("set-cookie") is .None
+    let out = s.call(.Get, "/logout", "Cookie: $cookie2\r\n")
+    assert (out.header("set-cookie") ?? "").contains("Max-Age=0")
+    // A tampered session starts over.
+    assert s.call(.Get, "/visit", "Cookie: session=AAAA${cookie2[12..]}\r\n").body == "1"
+}
+
+test "requests that change state are refused from other origins" {
+    let s = pressure.Shard.new(site(true, ["https://partner.test"], true)?)
+    assert s.call(.Post, "/change").status == 200
+    assert s.call(.Post, "/change", "Origin: https://evil.test\r\n").status == 403
+    assert s.call(.Post, "/change", "Origin: http://localhost\r\n").status == 200
+    assert s.call(.Post, "/change", "Sec-Fetch-Site: cross-site\r\nOrigin: https://evil.test\r\n").status == 403
+    assert s.call(.Post, "/change", "Sec-Fetch-Site: same-site\r\n").status == 403
+    assert s.call(.Post, "/change", "Sec-Fetch-Site: same-origin\r\n").status == 200
+    assert s.call(.Post, "/change", "Sec-Fetch-Site: cross-site\r\nOrigin: https://partner.test\r\n").status == 200
+    // Reading is always fine.
+    assert s.call(.Get, "/me", "Sec-Fetch-Site: cross-site\r\n").status == 200
+    let open = pressure.Shard.new(site(true, [], false)?)
+    assert open.call(.Post, "/change", "Sec-Fetch-Site: cross-site\r\n").status == 200
+}
+
+// ---------------------------------------------------------------------------------------------
+// Passwords and tokens.
+
+test "passwords hash with Argon2id and verify in constant time" {
+    provide { crypto.Unaudited, std.sys.Random.Fixed } {
+        let stored: str = pressure.hash_password("correct horse")?
+        assert stored.starts_with("$$argon2id$$v=19$$m=19456,t=2,p=1$$")
+        assert pressure.verify_password("correct horse", stored)
+        assert !pressure.verify_password("correct horsf", stored)
+        assert !pressure.verify_password("correct horse", "")
+        assert !pressure.verify_password("correct horse", "$$argon2i$$v=19$$m=19456,t=2,p=1$$aaaaaaaaaaaaaaaaaaaaaa$$aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        // A stored hash asking for 4 GiB of memory is refused, not run.
+        let parts: Vec<str> = []
+        for p in stored.split("$") { parts.push(p.clone()) }
+        let greedy: str = "$$argon2id$$v=19$$m=4194304,t=2,p=1$$"
+        greedy.push(parts[4])
+        greedy.push("$$")
+        greedy.push(parts[5])
+        assert !pressure.verify_password("correct horse", greedy)
+        // The same hash with honest costs still verifies, so the refusal is about the costs.
+        let honest: str = "$$argon2id$$v=19$$m=19456,t=2,p=1$$"
+        honest.push(parts[4])
+        honest.push("$$")
+        honest.push(parts[5])
+        assert pressure.verify_password("correct horse", honest)
+    }
+}
+
+test "tokens are random, stored by digest, and compared in constant time" {
+    provide { std.sys.Random.Live } {
+        let a: str = pressure.random_token()?
+        let b: str = pressure.random_token()?
+        assert a.len() == 43
+        assert a != b
+    }
+    assert pressure.token_digest("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert pressure.secrets_equal("same", "same")
+    assert !pressure.secrets_equal("same", "sane")
+}
+
+// ---------------------------------------------------------------------------------------------
+// A login through effects: handlers stay pure, the Effects layer holds the crypto.
+
+priv fn sign_in(mut c: pressure.Ctx<State>, _s: State) {
+    c.perform("auth.check", c.body_text(), signed_in)
+}
+
+priv fn signed_in(mut c: pressure.Ctx<State>, _s: State, r: Result<str, str>) {
+    match r {
+        .Ok(user) => {
+            let _ = c.session_set("user", user)
+            c.text(200, "welcome")
+        },
+        .Err(_) => c.text(401, "wrong name or password"),
+    }
+}
+
+priv fn whoami(mut c: pressure.Ctx<State>, _s: State) {
+    c.text(200, c.session("user") ?? "nobody")
+}
+
+priv fn accounts_site() -> pressure.App<State> fails { pressure.BuildError } {
+    let e = pressure.Engine.new(State {})
+    e.secret(pressure.Secret { key: KEY })
+    e.post("/login", sign_in)
+    e.get("/whoami", whoami)
+    e.build()?
+}
+
+/// One account, `ada` with password `lovelace`, hashed when the layer starts.
+layer pressure.secure_tests.Accounts: pressure.Effects needs { crypto.Crypto, std.sys.Random } fails { crypto.Error, std.os.Errno } {
+    let stored: str = pressure.hash_password("lovelace")?
+    fn perform(op: str, input: str) -> str fails { pressure.EffectError } {
+        if op != "auth.check" { fail pressure.EffectError { message: "no effect named $op" } }
+        let colon: u64 = input.find(":") ?? fail pressure.EffectError { message: "expected name:password" }
+        if input[..colon] == "ada" && pressure.verify_password(input[colon + 1..], stored) { return "ada" }
+        fail pressure.EffectError { message: "wrong name or password" }
+    }
+}
+
+layer pressure.secure_tests.AccountsApp: http.App needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, pressure.Effects } fails { pressure.BuildError } {
+    let app: pressure.App<State> = accounts_site()?
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { app.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { app.respond_io(mut req) }
+}
+
+test "a login checks the password in an effect and keeps the user in the session" {
+    // A real clock: sessions expire, and with no clock (Clock.Fixed reads the epoch) they would be refused.
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Live, crypto.Unaudited, std.sys.Random.Fixed, pressure.secure_tests.Accounts, pressure.secure_tests.AccountsApp } {
+        let bad = http.call_req(http.TestReq.post("/login").body_text("ada:babbage"))
+        assert bad.status == 401
+        let ok = http.call_req(http.TestReq.post("/login").body_text("ada:lovelace"))
+        assert ok.status == 200
+        let set: str = (ok.header("set-cookie") ?? "").to_owned()
+        assert set.starts_with("session=")
+        let end: u64 = set.find(";") ?? set.len()
+        let cookie: str = set[..end].clone()
+        let me = http.call_req(http.TestReq.get("/whoami").header("Cookie", cookie))
+        assert me.body_text()? == "ada"
+        assert http.call_req(http.TestReq.get("/whoami")).body_text()? == "nobody"
+    }
+}

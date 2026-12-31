@@ -45,7 +45,7 @@ pub fn App.ws_accept<S>(app: App<S>, meta: http.RequestMeta, mut req: http.Reque
         return .Reply(http.Response.text(426, "426 unsupported WebSocket version").with_added_header("Sec-WebSocket-Version", "13"))
     }
     if req.header("Origin") is .Some(origin) {
-        if !origin_allowed(origin, req.header("Host") ?? "", app.options.ws_origins) {
+        if !origin_allowed(origin, req.header("Host") ?? "", app.options.trusted_origins) {
             return .Reply(http.Response.text(403, "403 this origin may not open WebSockets here"))
         }
     }
@@ -84,7 +84,7 @@ pub fn App.ws_accept<S>(app: App<S>, meta: http.RequestMeta, mut req: http.Reque
 
 /// Answers one WebSocket message: runs the message handlers, publishes their events, and
 /// returns their `ws_send` replies (length-prefixed) and close request for the socket loop.
-pub fn App.ws_message<S>(app: App<S>, mut req: http.Request) -> http.Outcome needs { std.sys.Stdio, Effects, http.SseHub } {
+pub fn App.ws_message<S>(app: App<S>, mut req: http.Request) -> http.Outcome needs { std.sys.Stdio, std.sys.Clock, Effects, http.SseHub } {
     let out: Outcome = app.run_effects(mut req)
     let Outcome { req: done, bufs: used, frames, pubs, ws_close, .. } = move out
     req = move done

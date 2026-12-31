@@ -10,7 +10,7 @@ priv fn said(mut c: pressure.Ctx<State>, _s: State) { c.ws_send(c.body_text()) }
 priv fn site(proxies: u64, limited: bool, move origins: Vec<str>) -> pressure.App<State> fails { pressure.BuildError } {
     let e = pressure.Engine.new(State {})
     e.options.trusted_proxies = proxies
-    e.options.ws_origins = origins
+    e.options.trusted_origins = origins
     if limited { e.rate_limit(pressure.RateLimit { per_second: 1, burst: 3 }) }
     e.get("/", hello)
     e.ws("/ws", joined, said)

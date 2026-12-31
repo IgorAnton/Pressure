@@ -1,0 +1,472 @@
+/// Cookies a client cannot forge or read, sessions in them, cross-origin request protection,
+/// HSTS, and password and token helpers.
+///
+/// Cookies and sessions use `std.crypto` (HMAC-SHA-256, AES-256-GCM, HKDF-SHA-256), which is
+/// pure, so they work inside handlers on every server path. Password hashing and random tokens
+/// need the `crypto.Crypto` service and `std.sys.Random`, so call them from an [[Effects]] layer;
+/// provide `crypto.Unaudited` (Blood's own code) or a native backend such as `crypto.awslc`
+/// (AWS-LC) there. Blood marks its own cryptography unaudited.
+namespace pressure
+
+// ---------------------------------------------------------------------------------------------
+// Keys.
+
+/// The app's secret for signed and private cookies and sessions, set with [[Engine.secret]].
+/// `key` must be at least 32 bytes from a secure random source (keep it out of the code, for
+/// example in an environment variable). Cookies made under `previous` are still accepted, so
+/// a key can be rotated without logging everyone out.
+pub struct Secret {
+    pub key: str,
+    pub previous: str = "",
+}
+
+/// The shortest secret [[Engine.secret]] accepts, in bytes.
+pub const MIN_SECRET_BYTES: u64 = 32
+
+/// Keys derived from one secret: one to sign, one to encrypt, one to derive nonces.
+priv struct Keys {
+    sign: [u8; 32],
+    seal: [u8; 32],
+    nonce: [u8; 32],
+}
+
+/// The current keys and, when set, the previous ones (accepted, never used to write).
+pub struct KeyRing {
+    priv current: Keys,
+    priv previous: Keys,
+    priv has_previous: bool,
+}
+
+priv fn derive_keys(secret: str) -> Keys {
+    let prk: [u8; 32] = std.crypto.hkdf_sha256_extract(std.bytes.of_str("pressure cookies v1"), std.bytes.of_str(secret))
+    Keys { sign: derive_one(prk, "sign"), seal: derive_one(prk, "seal"), nonce: derive_one(prk, "nonce") }
+}
+
+priv fn derive_one(prk: [u8; 32], info: str) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    // 32 bytes is far below HKDF's limit, so this cannot fail.
+    let bytes: Vec<u8> = std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str(info), 32) ?? []
+    for i in 0..std.num.min(32, bytes.len()) { out[i] = bytes[i] }
+    out
+}
+
+/// The keys for `secret`, or `.None` when its key is shorter than [[MIN_SECRET_BYTES]].
+pub fn KeyRing.of(secret: Secret) -> Option<KeyRing> {
+    if secret.key.len() < MIN_SECRET_BYTES { return .None }
+    if !secret.previous.is_empty() && secret.previous.len() < MIN_SECRET_BYTES { return .None }
+    let current: Keys = derive_keys(secret.key)
+    let has_previous: bool = !secret.previous.is_empty()
+    let previous: Keys = if has_previous { derive_keys(secret.previous) } else { current.clone() }
+    .Some(KeyRing { current, previous, has_previous })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Signed and private values.
+
+priv fn b64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+priv fn unb64(s: str) -> Option<Vec<u8>> {
+    let decoded: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(std.bytes.of_str(s), .UrlNoPad)
+    match decoded {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn be64(n: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0u8; 8]
+    for i in 0..8 { out[i] = ((n >> (56 - 8 * i)) & 0xFF).to_u8() }
+    out
+}
+
+priv fn read_be64(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..8 { n = (n << 8) | b[i].to_u64() }
+    n
+}
+
+/// What a signature covers: the purpose, the cookie's name, its expiry and the value, so a
+/// value signed for one cookie or purpose is refused as another.
+priv fn signed_input(purpose: str, name: str, expires_s: u64, value: [u8]) -> Vec<u8> {
+    let input: Vec<u8> = std.bytes.of_str(purpose)
+    input.push(0u8)
+    for b in std.bytes.of_str(name) { input.push(b) }
+    input.push(0u8)
+    for b in be64(expires_s) { input.push(b) }
+    for b in value { input.push(b) }
+    input
+}
+
+/// `value` signed for cookie `name`, valid until `expires_s` (Unix seconds; `0` for no expiry):
+/// `<value>.<expiry>.<tag>` in URL-safe base64.
+pub fn KeyRing.sign(r: KeyRing, name: str, value: str, expires_s: u64) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(value)
+    let tag: [u8; 32] = std.crypto.hmac_sha256(r.current.sign, signed_input("signed", name, expires_s, raw))
+    "${b64(raw)}.$expires_s.${b64(tag)}"
+}
+
+/// The value [[KeyRing.sign]] made for cookie `name`, if `signed` is untampered and not expired
+/// at `now_s`. With `now_s == 0` (no clock) values that expire are refused.
+pub fn KeyRing.verify(r: KeyRing, name: str, signed: str, now_s: u64) -> Option<str> {
+    let first: u64 = signed.find(".") ?? return .None
+    let rest: str = signed[first + 1..].clone()
+    let second: u64 = rest.find(".") ?? return .None
+    let raw: Vec<u8> = unb64(signed[..first]) ?? return .None
+    let expires_s: u64 = std.num.parse_u64(rest[..second]) ?? return .None
+    let tag: Vec<u8> = unb64(rest[second + 1..]) ?? return .None
+    if tag.len() != 32 { return .None }
+    let input: Vec<u8> = signed_input("signed", name, expires_s, raw)
+    let ok: bool = std.crypto.hmac_sha256_verify(r.current.sign, input, tag) || (r.has_previous && std.crypto.hmac_sha256_verify(r.previous.sign, input, tag))
+    if !ok || !live(expires_s, now_s) { return .None }
+    match try std.bytes.to_str(raw) {
+        .Ok(s) => .Some(s.clone()),
+        .Err(_) => .None,
+    }
+}
+
+priv fn live(expires_s: u64, now_s: u64) -> bool {
+    expires_s == 0 || (now_s > 0 && now_s < expires_s)
+}
+
+/// `value` encrypted and authenticated for cookie `name` (AES-256-GCM), valid until
+/// `expires_s`. The nonce is derived from the keyed hash of everything sealed (a synthetic
+/// nonce), so no random source is needed; sealing the same value twice gives the same text.
+/// `.None` only if AES-GCM refuses the input, which a value this size never makes it do.
+pub fn KeyRing.seal(r: KeyRing, name: str, value: [u8], expires_s: u64) -> Option<str> {
+    let input: Vec<u8> = signed_input("private", name, expires_s, value)
+    let mac: [u8; 32] = std.crypto.hmac_sha256(r.current.nonce, input)
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0..12 { nonce[i] = mac[i] }
+    let plain: Vec<u8> = []
+    for b in be64(expires_s) { plain.push(b) }
+    for b in value { plain.push(b) }
+    let sealed: std.bytes.Bytes = std.bytes.Bytes.new()
+    sealed.push_bytes(nonce)
+    let aad: Vec<u8> = signed_input("private", name, 0, [])
+    let done: Result<(), std.crypto.AeadError> = try std.crypto.aes_gcm_seal(r.current.seal, nonce, aad, plain, mut sealed)
+    match done {
+        .Ok(_) => .Some(b64(sealed.view_of())),
+        .Err(_) => .None,
+    }
+}
+
+/// The bytes [[KeyRing.seal]] sealed for cookie `name`, if `text` is authentic and not
+/// expired at `now_s`.
+pub fn KeyRing.open(r: KeyRing, name: str, text: str, now_s: u64) -> Option<Vec<u8>> {
+    let sealed: Vec<u8> = unb64(text) ?? return .None
+    if sealed.len() < 12 + 8 + 16 { return .None }
+    let aad: Vec<u8> = signed_input("private", name, 0, [])
+    let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    let opened: bool = open_with(r.current, aad, sealed, mut plain) || (r.has_previous && open_with(r.previous, aad, sealed, mut plain))
+    if !opened { return .None }
+    let body: [u8] = plain.view_of()
+    let expires_s: u64 = read_be64(body[..8])
+    if !live(expires_s, now_s) { return .None }
+    .Some(body[8..].to_vec())
+}
+
+priv fn open_with(k: Keys, aad: [u8], sealed: [u8], mut plain: std.bytes.Bytes) -> bool {
+    plain.clear()
+    let r: Result<(), std.crypto.AeadError> = try std.crypto.aes_gcm_open(k.seal, sealed[..12], aad, sealed[12..], mut plain)
+    r is .Ok(_)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cookies and sessions on Ctx.
+
+/// The cookie that holds [[Ctx.session]] data.
+pub const SESSION_COOKIE: str = "session"
+
+/// Cookies longer than this are refused: browsers drop cookies over 4096 bytes.
+pub const MAX_COOKIE_BYTES: u64 = 4000
+
+/// Sets cookie `name` to `value`, signed so the client can read but not change it, for
+/// `max_age_s` seconds (`0` for a browser-session cookie that never expires server-side). The
+/// cookie is `HttpOnly`, `SameSite=Lax`, and `Secure` unless `Options.secure_cookies` is off.
+/// Returns `false` without [[Engine.secret]], or when the result is too long or the name is bad.
+pub fn Ctx.set_signed_cookie<S>(mut c: Ctx<S>, name: str, value: str, max_age_s: u64 = 0) -> bool {
+    let .Some(r) = c.keyring else { return false }
+    let text: str = r.sign(name, value, c.expiry(max_age_s))
+    c.put_cookie(name, text, max_age_s)
+}
+
+/// The value of a cookie [[Ctx.set_signed_cookie]] set, or `.None` if it is missing, changed,
+/// expired, or there is no [[Engine.secret]].
+pub fn Ctx.signed_cookie<S>(c: Ctx<S>, name: str) -> Option<str> {
+    let .Some(r) = c.keyring else { return .None }
+    let raw: str = c.cookie(name) ?? return .None
+    r.verify(name, raw, c.now_ms / 1000)
+}
+
+/// Like [[Ctx.set_signed_cookie]], but encrypted, so the client can neither read nor change it.
+pub fn Ctx.set_private_cookie<S>(mut c: Ctx<S>, name: str, value: str, max_age_s: u64 = 0) -> bool {
+    let .Some(r) = c.keyring else { return false }
+    let text: str = r.seal(name, std.bytes.of_str(value), c.expiry(max_age_s)) ?? return false
+    c.put_cookie(name, text, max_age_s)
+}
+
+/// The value of a cookie [[Ctx.set_private_cookie]] set, or `.None`.
+pub fn Ctx.private_cookie<S>(c: Ctx<S>, name: str) -> Option<str> {
+    let .Some(r) = c.keyring else { return .None }
+    let raw: str = c.cookie(name) ?? return .None
+    let bytes: Vec<u8> = r.open(name, raw, c.now_ms / 1000) ?? return .None
+    match try std.bytes.to_str(bytes) {
+        .Ok(s) => .Some(s.clone()),
+        .Err(_) => .None,
+    }
+}
+
+/// Tells the browser to delete cookie `name`.
+pub fn Ctx.remove_cookie<S>(mut c: Ctx<S>, name: str) -> bool {
+    if !cookie_name_ok(name) { return false }
+    let secure: str = if c.secure_cookies { "; Secure" } else { "" }
+    c.header_set("Set-Cookie", "$name=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax$secure")
+}
+
+priv fn Ctx.expiry<S>(c: Ctx<S>, max_age_s: u64) -> u64 {
+    if max_age_s == 0 { 0 } else if c.now_ms == 0 { 1 } else { c.now_ms / 1000 + max_age_s }
+}
+
+priv fn cookie_name_ok(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        if b <= ' ' || b >= 127 || b == ';' || b == ',' || b == '"' || b == '\\' || b == '=' { return false }
+    }
+    true
+}
+
+priv fn Ctx.put_cookie<S>(mut c: Ctx<S>, name: str, text: str, max_age_s: u64) -> bool {
+    if !cookie_name_ok(name) || name.len() + text.len() > MAX_COOKIE_BYTES { return false }
+    c.set_cookie(name, text, max_age_s, c.secure_cookies)
+}
+
+/// The session value `key`: sessions live in an encrypted cookie ([[SESSION_COOKIE]]), so they
+/// need [[Engine.secret]] and hold at most about 3 KB. `.None` when unset.
+pub fn Ctx.session<S>(mut c: Ctx<S>, key: str) -> Option<str> {
+    c.load_session()
+    for (k, v) in c.session_data {
+        if k == key { return .Some(v.clone()) }
+    }
+    .None
+}
+
+/// Sets session value `key`; the cookie is written when the request finishes. Returns `false`
+/// without [[Engine.secret]].
+pub fn Ctx.session_set<S>(mut c: Ctx<S>, key: str, value: str) -> bool {
+    if c.keyring is .None { return false }
+    c.load_session()
+    for i in 0..c.session_data.len() {
+        if c.session_data[i].0 == key {
+            c.session_data[i] = (key.clone(), value.clone())
+            c.session_state = SESSION_DIRTY
+            return true
+        }
+    }
+    c.session_data.push((key.clone(), value.clone()))
+    c.session_state = SESSION_DIRTY
+    true
+}
+
+/// Removes session value `key`.
+pub fn Ctx.session_remove<S>(mut c: Ctx<S>, key: str) {
+    c.load_session()
+    let kept: Vec<(str, str)> = []
+    for (k, v) in c.session_data {
+        if k != key { kept.push((k.clone(), v.clone())) }
+    }
+    if kept.len() != c.session_data.len() {
+        c.session_data = move kept
+        c.session_state = SESSION_DIRTY
+    }
+}
+
+/// Ends the session (logging out): the cookie is deleted when the request finishes.
+pub fn Ctx.session_clear<S>(mut c: Ctx<S>) {
+    c.session_data = []
+    c.session_state = SESSION_CLEARED
+}
+
+priv const SESSION_UNREAD: u8 = 0u8
+priv const SESSION_READ: u8 = 1u8
+priv const SESSION_DIRTY: u8 = 2u8
+priv const SESSION_CLEARED: u8 = 3u8
+
+priv fn Ctx.load_session<S>(mut c: Ctx<S>) {
+    if c.session_state != SESSION_UNREAD { return }
+    c.session_state = SESSION_READ
+    let .Some(r) = c.keyring else { return }
+    let raw: str = c.cookie(SESSION_COOKIE) ?? return
+    let bytes: Vec<u8> = r.open(SESSION_COOKIE, raw, c.now_ms / 1000) ?? return
+    c.session_data = decode_pairs(bytes)
+}
+
+/// Writes the session cookie if the session changed. [[Ctx.finish]] calls it; servers need not.
+pub fn Ctx.save_session<S>(mut c: Ctx<S>) {
+    if c.session_state == SESSION_CLEARED {
+        let _ = c.remove_cookie(SESSION_COOKIE)
+        return
+    }
+    if c.session_state != SESSION_DIRTY { return }
+    let .Some(r) = c.keyring else { return }
+    let sealed: Option<str> = r.seal(SESSION_COOKIE, encode_pairs(c.session_data), c.expiry(c.session_max_age_s))
+    if !(sealed is .Some(text) && c.put_cookie(SESSION_COOKIE, text, c.session_max_age_s)) {
+        c.errors.push("session too large for its cookie: not saved")
+    }
+}
+
+/// Pairs as `<len>:key<len>:value...`.
+priv fn encode_pairs(pairs: [(str, str)]) -> Vec<u8> {
+    let out: str = ""
+    for (k, v) in pairs {
+        out.push("${k.len()}:")
+        out.push(k)
+        out.push("${v.len()}:")
+        out.push(v)
+    }
+    std.bytes.of_str(out)
+}
+
+priv fn decode_pairs(bytes: [u8]) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    let text: str = std.bytes.to_str(bytes) ?? return pairs
+    let at: u64 = 0
+    while at < text.len() {
+        let k: str = take_field(text, mut at) ?? return []
+        let v: str = take_field(text, mut at) ?? return []
+        pairs.push((k, v))
+    }
+    pairs
+}
+
+priv fn take_field(text: str, mut at: u64) -> Option<str> {
+    let colon: u64 = std.text.find_byte_in(text, at, text.len(), ':')
+    if colon >= text.len() { return .None }
+    let n: u64 = std.num.parse_u64(text[at..colon]) ?? return .None
+    if n > text.len() - colon - 1 { return .None }
+    let start: u64 = colon + 1
+    if !text.is_char_boundary(start + n) { return .None }
+    at = start + n
+    .Some(text[start..start + n].clone())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cross-origin requests.
+
+/// Whether a request may change state, judged from what browsers send: `GET`, `HEAD` and
+/// `OPTIONS` always may. Others are refused when the browser says they come from another site
+/// (`Sec-Fetch-Site: cross-site` or `same-site`), or, from browsers that do not send that,
+/// when `Origin` names a host other than `host`. Origins in `trusted` (or `"*"`) are allowed.
+/// Requests with neither header come from programs, not browsers, and are allowed: this stops
+/// cross-site request forgery, which needs a visitor's browser.
+pub fn cross_origin_ok(method: http.Method, fetch_site: Option<str>, origin: Option<str>, host: str, trusted: [str]) -> bool {
+    if method is .Get | .Head | .Options { return true }
+    if fetch_site is .Some(site) {
+        if site == "same-origin" || site == "none" { return true }
+        return match origin {
+            .Some(o) => trusted_origin(o, trusted),
+            .None => false,
+        }
+    }
+    match origin {
+        .Some(o) => origin_allowed(o, host, trusted),
+        .None => true,
+    }
+}
+
+priv fn trusted_origin(origin: str, trusted: [str]) -> bool {
+    for t in trusted {
+        if t == "*" || std.text.eq_ignore_ascii_case(t, origin) { return true }
+    }
+    false
+}
+
+/// The `403` answer for a cross-origin request [[cross_origin_ok]] refused.
+pub fn cross_origin_refused() -> http.Response {
+    http.Response.text(403, "403 cross-origin request refused")
+}
+
+/// Middleware that adds `Strict-Transport-Security` (two years, subdomains included), so
+/// browsers only use HTTPS for the site from then on. Only add it when the site is served over
+/// HTTPS (for example behind a TLS proxy); browsers ignore it over plain HTTP.
+pub fn hsts<S>() -> fn(mut Ctx<S>, S) {
+    { c, s => hsts_fn<S>(mut c, s) }
+}
+
+priv fn hsts_fn<S>(mut c: Ctx<S>, s: S) {
+    let _ = c.header_set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
+    c.next(s)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Passwords and tokens (for Effects layers).
+
+/// Argon2id costs for [[hash_password]]: 19 MiB, 2 passes, 1 lane (the OWASP minimum).
+pub fn password_params() -> crypto.argon2.Params {
+    crypto.argon2.Params { mem_kib: 19_456u32, iterations: 2u32, parallelism: 1u32 }
+}
+
+/// Hashes `password` with Argon2id and a fresh 16-byte salt, as a standard PHC string
+/// (`$argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>`) to store instead of the password.
+pub fn hash_password(password: str) -> str needs { crypto.Crypto, std.sys.Random } fails { crypto.Error, std.os.Errno } {
+    let salt: Vec<u8> = std.sys.Random.bytes(16)?
+    let p: crypto.argon2.Params = password_params()
+    let hash: Vec<u8> = crypto.argon2.hash(std.bytes.of_str(password), salt, p, 32)?
+    let s64: str = std.enc.base64_str(salt, .StandardNoPad)
+    let h64: str = std.enc.base64_str(hash, .StandardNoPad)
+    "$$argon2id$$v=19$$m=${p.mem_kib},t=${p.iterations},p=${p.parallelism}$$$s64$$$h64"
+}
+
+/// The most memory a stored hash may ask [[verify_password]] for (256 MiB), so a tampered
+/// hash cannot make the server allocate without bound.
+pub const MAX_PASSWORD_MEM_KIB: u32 = 262_144u32
+
+/// Whether `password` matches `stored`, a hash from [[hash_password]] (any Argon2id costs up to
+/// [[MAX_PASSWORD_MEM_KIB]], 10 passes and 8 lanes). Compares in constant time. A malformed
+/// `stored` never matches.
+pub fn verify_password(password: str, stored: str) -> bool needs { crypto.Crypto } {
+    let parts: Vec<str> = []
+    for p in stored.split("$") { parts.push(p.clone()) }
+    // ["", "argon2id", "v=19", "m=..,t=..,p=..", salt, hash]
+    if parts.len() != 6 || !parts[0].is_empty() || parts[1] != "argon2id" || parts[2] != "v=19" { return false }
+    let m: u64 = 0
+    let t: u64 = 0
+    let l: u64 = 0
+    for kv in parts[3].split(",") {
+        let eq: u64 = kv.find("=") ?? return false
+        let n: u64 = std.num.parse_u64(kv[eq + 1..]) ?? return false
+        match kv[..eq] {
+            "m" => m = n,
+            "t" => t = n,
+            "p" => l = n,
+            _ => return false,
+        }
+    }
+    if m == 0 || m > MAX_PASSWORD_MEM_KIB.to_u64() || t == 0 || t > 10 || l == 0 || l > 8 { return false }
+    let salt: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(parts[4]), .StandardNoPad) ?? return false
+    let want: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(parts[5]), .StandardNoPad) ?? return false
+    if want.len() < 16 || want.len() > 64 { return false }
+    let p: crypto.argon2.Params = crypto.argon2.Params { mem_kib: m.to_u32(), iterations: t.to_u32(), parallelism: l.to_u32() }
+    let got: Result<Vec<u8>, crypto.Error> = try crypto.argon2.hash(std.bytes.of_str(password), salt, p, want.len())
+    match got {
+        .Ok(h) => std.crypto.ct_eq(h, want),
+        .Err(_) => false,
+    }
+}
+
+/// A random token of `bytes` bytes (32 by default) in URL-safe base64, for API keys, password
+/// reset links and the like. Store [[token_digest]] of it, not the token.
+pub fn random_token(bytes: u64 = 32) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    b64(std.sys.Random.bytes(std.num.max(16, bytes))?)
+}
+
+/// The SHA-256 of `token` in hex: store this, and look tokens up by it, so a leaked database
+/// does not leak working tokens.
+pub fn token_digest(token: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
+}
+
+/// Compares two secrets in time that does not depend on where they differ.
+pub fn secrets_equal(a: str, b: str) -> bool {
+    std.crypto.ct_eq(std.bytes.of_str(a), std.bytes.of_str(b))
+}

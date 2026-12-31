@@ -198,13 +198,57 @@ things to know:
   it). The table is fixed-size and lock-free (8 bytes per slot, 16,384 slots by default), so
   a flood of addresses can't grow memory, and it adds about 170 ns per request. Each process
   counts separately, so with `serve_processes` a client's budget is per worker.
-- **WebSocket origins.** A browser handshake whose `Origin` isn't the server's own host gets
-  `403`, which stops other sites from opening sockets with a visitor's cookies (cross-site
-  WebSocket hijacking). Allow others with `e.options.ws_origins = ["https://app.example.com"]`
-  (or `["*"]`). Handshakes with no `Origin` come from programs, not browsers, and aren't
-  checked. Behind a proxy, pass the original `Host` through (`proxy_set_header Host $host`).
+- **Cross-origin requests.** A browser request that changes state (`POST`, `PUT`, `PATCH`,
+  `DELETE`, ...) from another site gets `403`, which stops cross-site request forgery without
+  tokens. It reads `Sec-Fetch-Site`, which modern browsers send, and falls back to `Origin`.
+  WebSocket handshakes from another origin get `403` too (cross-site WebSocket hijacking).
+  Requests with neither header come from programs, not browsers, and aren't checked. Allow
+  other sites with `e.options.trusted_origins = ["https://app.example.com"]` (or `["*"]`), or
+  turn the check off with `e.options.cross_origin_protection = false`. If you use
+  `cors_any()` for a browser API on another origin, list that origin. Behind a proxy, pass the
+  original `Host` through (`proxy_set_header Host $host`).
 - **Request bodies** are capped by `config.limits.max_body`, WebSocket messages at 1 MiB, and
   a WebSocket reader that falls 4 MiB behind is closed.
+- **HSTS.** `e.use(pressure.hsts<State>())` tells browsers to use only HTTPS for the site
+  from then on. Add it only once the site is served over HTTPS.
+
+## Cookies, sessions and passwords
+
+```blood
+e.secret(pressure.Secret { key: std.sys.Env.var("APP_SECRET") ?? "" })   // 32+ bytes
+
+fn remember(mut c: pressure.Ctx<State>, _s: State) {
+    let _ = c.set_signed_cookie("theme", "dark", 86_400)  // readable, but can't be changed
+    let _ = c.set_private_cookie("cart", "3 apples")       // can't be read or changed
+    let _ = c.session_set("user", "ada")                   // encrypted session cookie
+    c.text(200, "${c.signed_cookie("theme") ?? "-"} ${c.session("user") ?? "-"}")
+}
+```
+
+- **Signed and private cookies.** `set_signed_cookie` adds an HMAC-SHA-256 tag; a changed
+  value, a value copied to another cookie name, or an expired one reads back as `.None`.
+  `set_private_cookie` encrypts with AES-256-GCM. Both are `HttpOnly`, `SameSite=Lax` and
+  `Secure` (set `e.options.secure_cookies = false` for plain HTTP other than `localhost`).
+- **Sessions** (`c.session`, `session_set`, `session_remove`, `session_clear`) live in an
+  encrypted cookie, written when the request finishes if they changed, for
+  `options.session_max_age_s` (7 days). No server-side store is needed, and they work across
+  `serve_processes` workers. A cookie holds at most about 3 KB, so store IDs, not records.
+- **Key rotation.** `pressure.Secret { key: new, previous: old }` writes with the new key and
+  still accepts cookies made with the old one. The build fails with `WeakSecret` if a key is
+  shorter than 32 bytes.
+- **Passwords and tokens.** Handlers are pure, so these run in an `Effects` layer:
+  `pressure.hash_password(pw)` (Argon2id with the OWASP-minimum costs, as a standard PHC
+  string), `pressure.verify_password(pw, stored)` (constant-time, and it refuses stored hashes
+  asking for over 256 MiB), `pressure.random_token()` (32 random bytes, URL-safe), and
+  `pressure.token_digest(token)` (SHA-256, to store instead of the token).
+  `pressure/secure_tests.blood` has a login that checks the password in an effect and keeps
+  the user in the session.
+
+Cookies and sessions use `std.crypto`, Blood's own pure implementation. Password hashing goes
+through the `crypto.Crypto` service, so you choose the backend where you provide it:
+`crypto.Unaudited` (Blood's own code) or a native one such as `crypto.awslc` (AWS-LC). Blood
+marks its own cryptography as unaudited, so treat these features as pre-production until it
+is.
 
 ## Static files
 

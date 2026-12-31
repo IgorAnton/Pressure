@@ -54,6 +54,7 @@ pub fn App.respond_exchange<S>(app: App<S>, meta: http.RequestMeta, mut req: htt
     if kind == KIND_STREAM_STEP { return app.stream_step(mut req) }
     let wait: u64 = app.admit(req, std.sys.Clock.now() / 1_000_000)
     if wait > 0 { return .Reply(too_many_requests(wait)) }
+    if !app.same_origin(req) { return .Reply(cross_origin_refused()) }
     if kind == KIND_WS { return app.ws_accept(meta, mut req) }
     if kind == KIND_STREAM { return app.stream_start(mut req) }
     let is_stream: bool = kind == KIND_SSE

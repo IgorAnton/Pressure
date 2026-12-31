@@ -41,10 +41,19 @@ pub struct Options {
     /// default) trusts none: [[Ctx.client_ip]] is then `""`, since `http` does not report the
     /// socket's peer address. See [[forwarded_client]].
     pub trusted_proxies: u64 = 0,
-    /// Origins (`https://app.example.com`) that may open WebSockets besides the server's own,
-    /// or `"*"` for any. A browser handshake from another origin gets `403`. See
-    /// [[origin_allowed]].
-    pub ws_origins: Vec<str> = [],
+    /// Origins (`https://app.example.com`) trusted besides the server's own, or `"*"` for any:
+    /// they may open WebSockets and send cross-origin requests that change state. See
+    /// [[origin_allowed]] and [[cross_origin_ok]].
+    pub trusted_origins: Vec<str> = [],
+    /// Refuse (`403`) requests that change state (`POST`, `PUT`, `PATCH`, `DELETE`, ...) when a
+    /// browser sends them from another origin: protection from cross-site request forgery.
+    pub cross_origin_protection: bool = true,
+    /// Mark cookies Pressure sets for [[Ctx.set_signed_cookie]], [[Ctx.set_private_cookie]] and
+    /// sessions `Secure`, so browsers only send them over HTTPS (and `localhost`). Turn it off
+    /// to use them over plain HTTP elsewhere.
+    pub secure_cookies: bool = true,
+    /// How long a session lasts after it last changed, in seconds (7 days).
+    pub session_max_age_s: u64 = 604_800,
 }
 
 /// The route table under construction. `S` is the application state every
@@ -58,6 +67,7 @@ pub struct Engine<S> {
     priv no_method: Vec<fn(mut Ctx<S>, S)>,
     priv statics: StaticTable = StaticTable {},
     priv limit: Option<RateLimit> = .None,
+    priv secret: Option<Secret> = .None,
 }
 
 /// A failure to build an [[App]] from an [[Engine]].
@@ -72,6 +82,8 @@ pub enum BuildError {
     /// [[Engine.rate_limit]] was set with no [[Options.trusted_proxies]], so there is no client
     /// address to count requests by.
     RateLimitNeedsProxy,
+    /// [[Engine.secret]] was given a key shorter than [[MIN_SECRET_BYTES]].
+    WeakSecret,
 }
 
 /// A new engine whose handlers borrow `state`.
@@ -223,6 +235,7 @@ pub struct App<S> {
     priv not_allowed: Chain<S>,
     priv statics: StaticTable,
     priv limiter: Option<Limiter> = .None,
+    priv keyring: Option<KeyRing> = .None,
 }
 
 priv const ANY_METHODS: [http.Method; 7] = [.Get, .Post, .Put, .Patch, .Delete, .Options, .Trace]
@@ -268,7 +281,11 @@ priv fn not_allowed_fn<S>() -> fn(mut Ctx<S>, S) {
 /// Compiles the engine into an [[App]]. Fails when routes conflict, a pattern is malformed, or a
 /// chain is longer than [[MAX_CHAIN]].
 pub fn Engine.build<S>(move e: Engine<S>) -> App<S> fails { BuildError } {
-    let Engine { state, options, root, global, no_route, no_method, statics, limit } = move e
+    let Engine { state, options, root, global, no_route, no_method, statics, limit, secret } = move e
+    let keyring: Option<KeyRing> = match secret {
+        .Some(s) => .Some(KeyRing.of(s) ?? fail BuildError.WeakSecret),
+        .None => .None,
+    }
     if limit is .Some(_) && options.trusted_proxies == 0 { fail BuildError.RateLimitNeedsProxy }
     let limiter: Option<Limiter> = match limit {
         .Some(l) => .Some(Limiter.new(l)),
@@ -323,7 +340,19 @@ pub fn Engine.build<S>(move e: Engine<S>) -> App<S> fails { BuildError } {
     } else {
         make_chain<S>(global, no_method, "", na)?
     }
-    App<S> { state, options, router, chains, ids, defs: table, kinds, not_found, not_allowed, statics, limiter }
+    App<S> { state, options, router, chains, ids, defs: table, kinds, not_found, not_allowed, statics, limiter, keyring }
+}
+
+/// Sets the app's secret, which signed and private cookies and sessions need. Read it from the
+/// environment, not the code; the build fails when it is shorter than [[MIN_SECRET_BYTES]].
+pub fn Engine.secret<S>(mut e: Engine<S>, move secret: Secret) {
+    e.secret = .Some(secret)
+}
+
+/// Whether `req` passes [[Options.cross_origin_protection]].
+pub fn App.same_origin<S>(app: App<S>, req: http.Request) -> bool {
+    if !app.options.cross_origin_protection { return true }
+    cross_origin_ok(req.method(), req.header("Sec-Fetch-Site"), req.header("Origin"), req.header("Host") ?? "", app.options.trusted_origins)
 }
 
 /// Limits every client to `limit` requests (see [[RateLimit]]); the rest get `429` with

@@ -47,7 +47,7 @@ pub fn App.respond<S>(app: App<S>, mut req: http.Request) -> http.Response {
 
 /// Builds the context for `req` (routed by `http`), taking ownership of the request and leaving
 /// an empty placeholder in `req` until the outcome hands it back.
-pub fn App.open_ctx<S>(app: App<S>, mut req: http.Request) -> Ctx<S> {
+pub fn App.open_ctx<S>(app: App<S>, mut req: http.Request, now_ms: u64 = 0) -> Ctx<S> {
     let placeholder: http.Request = http.Request.from_wire(req.wire(), std.bytes.Bytes.new())
     let owned: http.Request = std.mem.replace(mut req, move placeholder)
     let status_in: u16 = owned.match_status
@@ -66,7 +66,7 @@ pub fn App.open_ctx<S>(app: App<S>, mut req: http.Request) -> Ctx<S> {
         let ch: view Chain<S> = app.not_found
         Ctx.open<S>(move owned, ch.fns, ch.len, "", move bufs)
     }
-    c.trust_proxies(app.options.trusted_proxies)
+    app.prepare(mut c, now_ms)
     c
 }
 

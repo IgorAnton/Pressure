@@ -41,6 +41,12 @@ pub struct Ctx<S> {
     priv stream: u8 = 0u8,
     priv cursor: Option<str> = .None,
     priv proxies: u64 = 0,
+    priv keyring: Option<KeyRing> = .None,
+    priv now_ms: u64 = 0,
+    priv secure_cookies: bool = true,
+    priv session_max_age_s: u64 = 0,
+    priv session_data: Vec<(str, str)> = [],
+    priv session_state: u8 = 0u8,
 }
 
 /// Buffers a `Ctx` borrows for one request and hands back afterwards, so the next request can
@@ -120,6 +126,7 @@ pub fn Ctx.open<S>(move req: http.Request, chain: [fn(mut Ctx<S>, S); 16], len: 
 /// Ends the request, returning the request, the response status and the buffers holding the
 /// response.
 pub fn Ctx.finish<S>(move c: Ctx<S>) -> Outcome {
+    c.save_session()
     let Ctx { req, status, content_type, headers, body, keys, full_path, errors, logs, file, needs_io, subs, frames, pubs, ws_close, stream, cursor, .. } = move c
     Outcome { req, status, bufs: Buffers { body, headers, content_type, full_path, keys, errors, logs }, file, needs_io, subs, frames, pubs, ws_close, stream, cursor }
 }
@@ -303,9 +310,20 @@ pub fn Ctx.client_ip<S>(c: Ctx<S>) -> str {
     forwarded_client(c.req.header("X-Forwarded-For"), c.req.header("X-Real-Ip"), c.proxies)
 }
 
-/// Sets how many proxies [[Ctx.client_ip]] trusts; servers copy [[Options.trusted_proxies]].
-pub fn Ctx.trust_proxies<S>(mut c: Ctx<S>, n: u64) {
-    c.proxies = n
+/// Milliseconds since 1970 when the request arrived, as the server saw it (`0` when served
+/// without a clock, as [[App.respond]] is).
+pub fn Ctx.time_ms<S>(c: Ctx<S>) -> u64 {
+    c.now_ms
+}
+
+/// Copies what the app's options and keys mean for one request into `c`: servers call this
+/// for every request, with the time it arrived.
+pub fn App.prepare<S>(app: App<S>, mut c: Ctx<S>, now_ms: u64) {
+    c.proxies = app.options.trusted_proxies
+    if app.keyring is .Some(_) { c.keyring = app.keyring.clone() }
+    c.now_ms = now_ms
+    c.secure_cookies = app.options.secure_cookies
+    c.session_max_age_s = app.options.session_max_age_s
 }
 
 /// The raw request body.
