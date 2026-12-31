@@ -176,7 +176,35 @@ provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, pressure.Effects.
   processes idle at about 3 MB each and stop within 0.3 s of Ctrl-C.
 
 `pressure.Config` also carries the `http` connection limits: max body and head size, header
-count, idle, read and write timeouts, and requests per keep-alive connection.
+count, idle, read and write timeouts, and requests per keep-alive connection. The defaults
+refuse bodies over 1 MiB (`413`), close a connection that hasn't sent a whole request within
+60 s, and close one that pauses more than 10 s in the middle of a request (slow-request
+attacks).
+
+## Security defaults
+
+Pressure is meant to run behind a reverse proxy (nginx, Caddy) that terminates TLS. Some
+things to know:
+
+- **Client addresses.** `http` doesn't report a socket's peer address, so Pressure only knows
+  who a client is from the proxy's `X-Forwarded-For`. Set `e.options.trusted_proxies` to the
+  number of proxies in front; `c.client_ip()` is then the entry the nearest one added, which
+  the client can't forge. With the default `0` it's `""`: an `X-Forwarded-For` a client sends
+  directly is never believed.
+- **Rate limits.** `e.rate_limit(pressure.RateLimit { per_second: 10, burst: 50 })` gives each
+  client a budget of `burst` requests, refilled at `per_second`, and answers the rest with
+  `429` and `Retry-After`. Static files, SSE and WebSocket handshakes count; messages on an
+  open socket and stream steps don't. It needs `trusted_proxies` (the build fails without
+  it). The table is fixed-size and lock-free (8 bytes per slot, 16,384 slots by default), so
+  a flood of addresses can't grow memory, and it adds about 170 ns per request. Each process
+  counts separately, so with `serve_processes` a client's budget is per worker.
+- **WebSocket origins.** A browser handshake whose `Origin` isn't the server's own host gets
+  `403`, which stops other sites from opening sockets with a visitor's cookies (cross-site
+  WebSocket hijacking). Allow others with `e.options.ws_origins = ["https://app.example.com"]`
+  (or `["*"]`). Handshakes with no `Origin` come from programs, not browsers, and aren't
+  checked. Behind a proxy, pass the original `Host` through (`proxy_set_header Host $host`).
+- **Request bodies** are capped by `config.limits.max_body`, WebSocket messages at 1 MiB, and
+  a WebSocket reader that falls 4 MiB behind is closed.
 
 ## Static files
 
@@ -378,7 +406,9 @@ were added, every target ran clean: 2 minutes each under `--fuzz` (about 104,000
 ## Not yet
 
 - Panic recovery. A Blood trap ends the process by design, so use recoverable failures in
-  handlers instead of `v[i]` on untrusted input.
+  handlers instead of `v[i]` on untrusted input. `serve_processes` restarts a worker that
+  dies this way.
+- Rate limits per WebSocket message, and limits shared across processes.
 - Multi-core serving on Windows, which has no `SO_REUSEPORT` load balancing.
 - While WebSockets or streams are open (or, with `serve_processes`, while a process has
   subscribers), the serve loop wakes every 5 ms to poll them.

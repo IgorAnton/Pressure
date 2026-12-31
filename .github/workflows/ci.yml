@@ -61,7 +61,7 @@ jobs:
       - name: Fuzz (20 s per target)
         if: runner.os == 'Linux'
         run: |
-          for k in "websocket frames" "websocket fragments" "forwarded events" "internal requests" "internal request injection"; do
+          for k in "websocket frames" "websocket fragments" "forwarded events" "internal requests" "internal request injection" "forwarded addresses" "rate limits"; do
             blood test pressure -k "fuzz $k" --fuzz 20s --engine vm
           done
       - name: Lint
@@ -113,6 +113,10 @@ jobs:
           for i in $(seq 1 50); do curl -fs http://127.0.0.1:8080/ >/dev/null && break; sleep 0.1; done
           echo "server processes: $(pgrep -f 'chat$' | wc -l)"
           python3 ../../.github/scripts/ws_clients.py
+          # Another site's page may not open a socket here.
+          ws="-H Upgrade:websocket -H Connection:Upgrade -H Sec-WebSocket-Version:13 -H Sec-WebSocket-Key:dGhlIHNhbXBsZSBub25jZQ=="
+          test "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 $ws -H 'Origin: https://evil.test' http://127.0.0.1:8080/ws/lobby)" = "403"
+          test "$(curl -s -o /dev/null -w '%{http_code}' --max-time 1 $ws -H 'Origin: http://127.0.0.1:8080' http://127.0.0.1:8080/ws/lobby || true)" = "101"
           # A killed worker is replaced, and the chat keeps working.
           kill -9 "$(pgrep -n -f 'chat$')"
           sleep 1

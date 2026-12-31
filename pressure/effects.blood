@@ -132,6 +132,8 @@ pub fn App.log_request<S>(app: App<S>, method: http.Method, path: str, status: u
 /// lines (plus an access-log line when `Options.access_log` is on) to stderr. Routes that
 /// subscribe or publish (SSE) get `500` here: serve those with [[App.respond_exchange]].
 pub fn App.respond_io<S>(app: App<S>, mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Effects } {
+    let wait: u64 = app.admit(req, std.sys.Clock.now() / 1_000_000)
+    if wait > 0 { return too_many_requests(wait) }
     let parts: (http.Response, Vec<(str, http.SseFrame)>) = app.respond_parts(mut req)
     if !parts.1.is_empty() { return http.Response.text(500, "500 this route publishes events: serve it with pressure.serve_stream") }
     parts.0

@@ -49,10 +49,13 @@ pub fn publish(topic: str, event: str, data: str) -> u64 needs { http.SseHub } {
 /// normal reply.
 pub fn App.respond_exchange<S>(app: App<S>, meta: http.RequestMeta, mut req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Effects, http.SseHub } {
     let kind: u8 = if req.match_status == 200u16 && req.route_id.to_u64() < app.kinds.len() { app.kinds[req.route_id.to_u64()] } else { KIND_PLAIN }
-    if kind == KIND_WS { return app.ws_accept(meta, mut req) }
+    // Messages on an open WebSocket and steps of a stream were admitted with their first request.
     if kind == KIND_WS_MESSAGE { return app.ws_message(mut req) }
-    if kind == KIND_STREAM { return app.stream_start(mut req) }
     if kind == KIND_STREAM_STEP { return app.stream_step(mut req) }
+    let wait: u64 = app.admit(req, std.sys.Clock.now() / 1_000_000)
+    if wait > 0 { return .Reply(too_many_requests(wait)) }
+    if kind == KIND_WS { return app.ws_accept(meta, mut req) }
+    if kind == KIND_STREAM { return app.stream_start(mut req) }
     let is_stream: bool = kind == KIND_SSE
     if !is_stream {
         let parts: (http.Response, Vec<(str, http.SseFrame)>) = app.respond_parts(mut req)

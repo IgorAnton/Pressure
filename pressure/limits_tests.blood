@@ -1,0 +1,125 @@
+namespace pressure.limits_tests
+
+@derive(Copy)
+pub struct State {}
+
+priv fn hello(mut c: pressure.Ctx<State>, _s: State) { c.text(200, "hi ${c.client_ip()}") }
+priv fn joined(mut c: pressure.Ctx<State>, _s: State) { c.ws_send("welcome") }
+priv fn said(mut c: pressure.Ctx<State>, _s: State) { c.ws_send(c.body_text()) }
+
+priv fn site(proxies: u64, limited: bool, move origins: Vec<str>) -> pressure.App<State> fails { pressure.BuildError } {
+    let e = pressure.Engine.new(State {})
+    e.options.trusted_proxies = proxies
+    e.options.ws_origins = origins
+    if limited { e.rate_limit(pressure.RateLimit { per_second: 1, burst: 3 }) }
+    e.get("/", hello)
+    e.ws("/ws", joined, said)
+    e.build()?
+}
+
+test "client addresses come only from trusted proxies" {
+    let xff: Option<str> = .Some("6.6.6.6, 1.2.3.4")
+    assert pressure.forwarded_client(xff, .Some("9.9.9.9"), 0) == ""
+    // One proxy appended the address it saw: the client cannot forge that one.
+    assert pressure.forwarded_client(xff, .None, 1) == "1.2.3.4"
+    assert pressure.forwarded_client(xff, .None, 2) == "6.6.6.6"
+    assert pressure.forwarded_client(xff, .None, 5) == "6.6.6.6"
+    assert pressure.forwarded_client(.None, .Some(" 9.9.9.9 "), 1) == "9.9.9.9"
+    assert pressure.forwarded_client(.Some(" , "), .Some("9.9.9.9"), 1) == "9.9.9.9"
+    let open = pressure.Shard.new(site(0, false, [])?)
+    assert open.call(.Get, "/", "X-Forwarded-For: 6.6.6.6\r\n").body == "hi "
+    let proxied = pressure.Shard.new(site(1, false, [])?)
+    assert proxied.call(.Get, "/", "X-Forwarded-For: 6.6.6.6, 1.2.3.4\r\n").body == "hi 1.2.3.4"
+}
+
+test "the limiter spends, refuses, refills and keeps clients apart" {
+    let l = pressure.Limiter.new(pressure.RateLimit { per_second: 2, burst: 3, slots: 64 })
+    let t: u64 = 1_000_000
+    assert l.admit("a", t) == 0
+    assert l.admit("a", t) == 0
+    assert l.admit("a", t) == 0
+    assert l.admit("a", t) == 1
+    assert l.admit("b", t) == 0
+    // Two per second: half a second buys one more.
+    assert l.admit("a", t + 512) == 0
+    assert l.admit("a", t + 512) == 1
+    assert l.admit("a", t + 60_000) == 0
+    let slow = pressure.Limiter.new(pressure.RateLimit { per_second: 0, burst: 1, slots: 64 })
+    assert slow.admit("a", t) == 0
+    assert slow.admit("a", t + 3_600_000) == 60
+    // A burst over the most a slot can hold is capped, not wrapped.
+    let huge = pressure.Limiter.new(pressure.RateLimit { per_second: 1, burst: 1_000_000, slots: 1 })
+    for _ in 0..4095 { assert huge.admit("a", t) == 0 }
+    assert huge.admit("a", t) > 0
+}
+
+test "a full table lets a newcomer take over a slot" {
+    let l = pressure.Limiter.new(pressure.RateLimit { per_second: 1, burst: 1, slots: 1 })
+    assert l.admit("a", 5_000) == 0
+    assert l.admit("a", 5_000) == 1
+    assert l.admit("b", 5_000) == 0
+}
+
+test "rate limits answer 429 and need a trusted proxy" {
+    let r: Result<pressure.App<State>, pressure.BuildError> = try site(0, true, [])
+    assert r is .Err(pressure.BuildError.RateLimitNeedsProxy)
+    let s = pressure.Shard.new(site(1, true, [])?)
+    for _ in 0..3 { assert s.call(.Get, "/", "X-Forwarded-For: 1.1.1.1\r\n").status == 200 }
+    let refused = s.call(.Get, "/", "X-Forwarded-For: 1.1.1.1\r\n")
+    assert refused.status == 429
+    assert refused.header("retry-after") == .Some("1")
+    // Another client, and a client faking the first's address behind the proxy, are separate.
+    assert s.call(.Get, "/", "X-Forwarded-For: 2.2.2.2\r\n").status == 200
+    assert s.call(.Get, "/", "X-Forwarded-For: 1.1.1.1, 3.3.3.3\r\n").status == 200
+}
+
+test "dates parse to milliseconds" {
+    assert pressure.date_ms(b"Date: Thu, 01 Jan 2026 00:00:00 GMT\r\n") == 1_767_225_600_000
+    assert pressure.date_ms(b"Thu, 01 Jan 2026 00:00:01 GMT") == 1_767_225_601_000
+    assert pressure.date_ms(b"soon") == 0
+}
+
+test "only the server's own origin and listed ones may open WebSockets" {
+    let none: Vec<str> = []
+    assert pressure.origin_allowed("https://app.test", "app.test", none)
+    assert pressure.origin_allowed("http://APP.test:8080", "app.test:8080", none)
+    assert pressure.origin_allowed("http://app.test/", "app.test", none)
+    assert !pressure.origin_allowed("https://evil.test", "app.test", none)
+    assert !pressure.origin_allowed("https://app.test.evil.test", "app.test", none)
+    assert !pressure.origin_allowed("null", "app.test", none)
+    assert !pressure.origin_allowed("https://", "", none)
+    assert pressure.origin_allowed("https://other.test", "app.test", ["https://other.test"])
+    assert pressure.origin_allowed("null", "app.test", ["*"])
+}
+
+layer pressure.limits_tests.Ex: http.Exchange needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, pressure.Effects, http.SseHub } fails { pressure.BuildError } {
+    let a: pressure.App<State> = site(1, true, ["https://friend.test"])?
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { a.register(mut b)? }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        a.respond_exchange(meta, mut req)
+    }
+}
+
+priv fn handshake(origin: str, client: str) -> http.TestReq {
+    let r = http.TestReq.get("/ws").host("app.test").header("Upgrade", "websocket").header("Connection", "Upgrade")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==").header("Sec-WebSocket-Version", "13")
+        .header("X-Forwarded-For", client)
+    if origin.is_empty() { r } else { r.header("Origin", origin) }
+}
+
+test "WebSocket handshakes check the origin and count against the limit" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, pressure.Effects.None, http.SseHub.Memory(http.SseHubConfig {}), pressure.limits_tests.Ex } {
+        provide { pressure.Streaming } {
+            let srv: http.TestServer = http.TestServer.new()?
+            assert srv.call(handshake("https://evil.test", "1.1.1.1")).status == 403
+            assert srv.call(handshake("https://friend.test", "2.2.2.2")).status == 101
+            assert srv.call(handshake("http://app.test", "3.3.3.3")).status == 101
+            // Programs send no Origin.
+            assert srv.call(handshake("", "4.4.4.4")).status == 101
+            // The limit (burst 3) covers handshakes too.
+            assert srv.call(handshake("", "4.4.4.4")).status == 101
+            assert srv.call(handshake("", "4.4.4.4")).status == 101
+            assert srv.call(handshake("", "4.4.4.4")).status == 429
+        }
+    }
+}

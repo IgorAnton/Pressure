@@ -40,6 +40,7 @@ pub struct Ctx<S> {
     priv ws_close: bool = false,
     priv stream: u8 = 0u8,
     priv cursor: Option<str> = .None,
+    priv proxies: u64 = 0,
 }
 
 /// Buffers a `Ctx` borrows for one request and hands back afterwards, so the next request can
@@ -299,12 +300,12 @@ pub fn Ctx.cookie<S>(c: Ctx<S>, name: str) -> Option<str> {
 /// The client address from `X-Forwarded-For` (first entry) or `X-Real-Ip`, or `""` when neither
 /// is present. Only trust these headers behind a proxy you control.
 pub fn Ctx.client_ip<S>(c: Ctx<S>) -> str {
-    if c.req.header("X-Forwarded-For") is .Some(v) {
-        let end: u64 = std.text.find_byte_in(v, 0, v.len(), ',')
-        let first: str = v[..end].trim()
-        if !first.is_empty() { return first }
-    }
-    c.req.header("X-Real-Ip") ?? ""
+    forwarded_client(c.req.header("X-Forwarded-For"), c.req.header("X-Real-Ip"), c.proxies)
+}
+
+/// Sets how many proxies [[Ctx.client_ip]] trusts; servers copy [[Options.trusted_proxies]].
+pub fn Ctx.trust_proxies<S>(mut c: Ctx<S>, n: u64) {
+    c.proxies = n
 }
 
 /// The raw request body.

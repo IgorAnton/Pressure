@@ -37,6 +37,14 @@ pub struct Options {
     pub server_header: str = "",
     /// Write `METHOD path status duration` to stderr for every request [[App.respond_io]] answers.
     pub access_log: bool = false,
+    /// How many reverse proxies in front of the server add to `X-Forwarded-For`. `0` (the
+    /// default) trusts none: [[Ctx.client_ip]] is then `""`, since `http` does not report the
+    /// socket's peer address. See [[forwarded_client]].
+    pub trusted_proxies: u64 = 0,
+    /// Origins (`https://app.example.com`) that may open WebSockets besides the server's own,
+    /// or `"*"` for any. A browser handshake from another origin gets `403`. See
+    /// [[origin_allowed]].
+    pub ws_origins: Vec<str> = [],
 }
 
 /// The route table under construction. `S` is the application state every
@@ -49,6 +57,7 @@ pub struct Engine<S> {
     priv no_route: Vec<fn(mut Ctx<S>, S)>,
     priv no_method: Vec<fn(mut Ctx<S>, S)>,
     priv statics: StaticTable = StaticTable {},
+    priv limit: Option<RateLimit> = .None,
 }
 
 /// A failure to build an [[App]] from an [[Engine]].
@@ -60,6 +69,9 @@ pub enum BuildError {
     ChainTooLong { path: str, count: u64 },
     /// A route has no handler.
     NoHandler { path: str },
+    /// [[Engine.rate_limit]] was set with no [[Options.trusted_proxies]], so there is no client
+    /// address to count requests by.
+    RateLimitNeedsProxy,
 }
 
 /// A new engine whose handlers borrow `state`.
@@ -210,6 +222,7 @@ pub struct App<S> {
     priv not_found: Chain<S>,
     priv not_allowed: Chain<S>,
     priv statics: StaticTable,
+    priv limiter: Option<Limiter> = .None,
 }
 
 priv const ANY_METHODS: [http.Method; 7] = [.Get, .Post, .Put, .Patch, .Delete, .Options, .Trace]
@@ -255,7 +268,12 @@ priv fn not_allowed_fn<S>() -> fn(mut Ctx<S>, S) {
 /// Compiles the engine into an [[App]]. Fails when routes conflict, a pattern is malformed, or a
 /// chain is longer than [[MAX_CHAIN]].
 pub fn Engine.build<S>(move e: Engine<S>) -> App<S> fails { BuildError } {
-    let Engine { state, options, root, global, no_route, no_method, statics } = move e
+    let Engine { state, options, root, global, no_route, no_method, statics, limit } = move e
+    if limit is .Some(_) && options.trusted_proxies == 0 { fail BuildError.RateLimitNeedsProxy }
+    let limiter: Option<Limiter> = match limit {
+        .Some(l) => .Some(Limiter.new(l)),
+        .None => .None,
+    }
     let defs: Vec<RouteDef<S>> = []
     flatten<S>(move root, mut defs)
     let nf: fn(mut Ctx<S>, S) = not_found_fn<S>()
@@ -305,7 +323,20 @@ pub fn Engine.build<S>(move e: Engine<S>) -> App<S> fails { BuildError } {
     } else {
         make_chain<S>(global, no_method, "", na)?
     }
-    App<S> { state, options, router, chains, ids, defs: table, kinds, not_found, not_allowed, statics }
+    App<S> { state, options, router, chains, ids, defs: table, kinds, not_found, not_allowed, statics, limiter }
+}
+
+/// Limits every client to `limit` requests (see [[RateLimit]]); the rest get `429` with
+/// `Retry-After`. Static files, SSE and WebSocket handshakes count; messages on an open
+/// WebSocket and steps of a stream do not. Needs [[Options.trusted_proxies]].
+pub fn Engine.rate_limit<S>(mut e: Engine<S>, limit: RateLimit) {
+    e.limit = .Some(limit)
+}
+
+/// `0` when `req` is within its client's rate limit at `now_ms`, otherwise the seconds to wait.
+pub fn App.admit<S>(app: App<S>, req: http.Request, now_ms: u64) -> u64 {
+    let .Some(l) = app.limiter else { return 0 }
+    l.admit_forwarded(req.header("X-Forwarded-For"), req.header("X-Real-Ip"), app.options.trusted_proxies, now_ms)
 }
 
 /// Every registered route as `(method, path)`, in registration order.

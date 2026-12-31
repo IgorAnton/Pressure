@@ -68,7 +68,7 @@ test "two clients chat in a room over real sockets" {
                     std.sys.IoError { path, kind } => "server I/O error: ${kind} $path",
                     http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => "conflicting routes",
                     pressure.BuildError.Conflict(m) => "bad routes: $m",
-                    pressure.BuildError.ChainTooLong { .. } | pressure.BuildError.NoHandler { .. } => "bad routes",
+                    pressure.BuildError.ChainTooLong { .. } | pressure.BuildError.NoHandler { .. } | pressure.BuildError.RateLimitNeedsProxy => "bad routes",
                     pressure.StaticError.Io(m) => "static files: $m",
                     pressure.StaticError.TooLarge { .. } => "static files are too large",
                 }

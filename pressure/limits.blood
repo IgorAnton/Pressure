@@ -1,0 +1,180 @@
+/// Request limits and client identity: who the client is behind trusted proxies, per-client
+/// rate limits, and which origins may open WebSockets.
+namespace pressure
+
+// ---------------------------------------------------------------------------------------------
+// Client addresses.
+
+/// The client's address as `trusted` reverse proxies reported it, or `""` with none trusted.
+///
+/// Each proxy appends the address it received from to `X-Forwarded-For`, so with `n` proxies
+/// the client is the `n`-th entry from the right: anything to its left was sent by the client
+/// and can be forged. Fewer entries than proxies means all of them were added by proxies, so the
+/// leftmost is the client. With no `X-Forwarded-For`, `X-Real-Ip` is used. `http` does not
+/// report the socket's peer address, so with no proxy in front Pressure cannot tell clients
+/// apart.
+pub fn forwarded_client(forwarded_for: Option<str>, real_ip: Option<str>, trusted: u64) -> str {
+    if trusted == 0 { return "" }
+    if forwarded_for is .Some(list) {
+        if forwarded_range(list, trusted) is .Some((a, b)) { return list[a..b].clone() }
+    }
+    (real_ip ?? "").trim().clone()
+}
+
+/// Where in an `X-Forwarded-For` list the client entry is, for [[forwarded_client]]; `.None`
+/// when the list holds no address.
+priv fn forwarded_range(list: str, trusted: u64) -> Option<(u64, u64)> {
+    // The last 32 non-empty entries, as byte ranges; only the rightmost few can be trusted.
+    let spans: [(u64, u64); 32] = [(0, 0); 32]
+    let n: u64 = 0
+    let start: u64 = 0
+    loop {
+        let end: u64 = std.text.find_byte_in(list, start, list.len(), ',')
+        let a: u64 = start
+        let b: u64 = end
+        while a < b && is_blank(list[a..a + 1]) { a += 1 }
+        while b > a && is_blank(list[b - 1..b]) { b -= 1 }
+        if a < b {
+            spans[n % 32] = (a, b)
+            n += 1
+        }
+        if end >= list.len() { break }
+        start = end + 1
+    }
+    if n == 0 { return .None }
+    let want: u64 = if n >= trusted { n - trusted } else { 0 }
+    if n - want > 32 { want = n - 32 }
+    .Some(spans[want % 32])
+}
+
+/// [[Limiter.admit]] for the client [[forwarded_client]] would name, without copying it.
+pub fn Limiter.admit_forwarded(l: Limiter, forwarded_for: Option<str>, real_ip: Option<str>, trusted: u64, now_ms: u64) -> u64 {
+    if trusted > 0 && forwarded_for is .Some(list) {
+        if forwarded_range(list, trusted) is .Some((a, b)) { return l.admit(list[a..b], now_ms) }
+    }
+    if trusted == 0 { return l.admit("", now_ms) }
+    l.admit((real_ip ?? "").trim(), now_ms)
+}
+
+priv fn is_blank(c: str) -> bool { c == " " || c == "\t" }
+
+// ---------------------------------------------------------------------------------------------
+// Rate limits.
+
+/// A request budget per client for [[Engine.rate_limit]]: each client may send `burst`
+/// requests at once (at most 4,095), refilled at `per_second`. Clients are told apart by
+/// [[forwarded_client]], so it needs [[Options.trusted_proxies]]. Each process keeps its own
+/// counts.
+@derive(Copy)
+pub struct RateLimit {
+    pub per_second: u64 = 10,
+    pub burst: u64 = 50,
+    /// Slots in the client table, 8 bytes each. A client hashed onto a slot another client
+    /// holds takes it over with a full budget, so memory stays fixed under a flood of addresses
+    /// (at the cost of a fresh budget when two active clients collide).
+    pub slots: u64 = 16_384,
+}
+
+priv const TIME_BITS: u64 = 24
+priv const TOKEN_BITS: u64 = 20
+priv const TIME_MASK: u64 = (1 << 24) - 1
+priv const TOKEN_MASK: u64 = (1 << 20) - 1
+/// Budget units in one request.
+priv const PER_REQUEST: u64 = 256
+/// Milliseconds in one time unit.
+priv const TICK_MS: u64 = 64
+
+/// The counts behind a [[RateLimit]]: one word per slot holding a tag of the client's address,
+/// its remaining budget (in 1/256 requests) and when it last sent (in 64 ms ticks, wrapping
+/// after 12 days). Updated with compare-and-swap, so it needs no lock.
+pub struct Limiter {
+    pub limit: RateLimit,
+    priv slots: Vec<std.sync.Atomic<u64>>,
+}
+
+pub fn Limiter.new(limit: RateLimit) -> Limiter {
+    let n: u64 = std.num.max(1, limit.slots)
+    let slots: Vec<std.sync.Atomic<u64>> = []
+    for _ in 0..n { slots.push(std.sync.Atomic.new(0u64)) }
+    let l: RateLimit = limit
+    l.per_second = std.num.min(l.per_second, 1_000_000)
+    l.burst = std.num.max(1, std.num.min(l.burst, TOKEN_MASK / PER_REQUEST))
+    Limiter { limit: l, slots }
+}
+
+priv fn client_hash(s: str) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    for ch in s.chars() {
+        h = (h ^ ch.to_u64()).wrapping_mul(0x0000_0100_0000_01b3u64)
+    }
+    // MurmurHash3's finalizer, so the high bits used for the tag depend on every input bit.
+    h = h ^ (h >> 33)
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccdu64)
+    h = h ^ (h >> 33)
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53u64)
+    h ^ (h >> 33)
+}
+
+/// Spends one request of `client`'s budget at `now_ms`: `0` when it may go ahead, otherwise how
+/// many seconds until it may try again.
+pub fn Limiter.admit(l: Limiter, client: str, now_ms: u64) -> u64 {
+    let h: u64 = client_hash(client)
+    let at: u64 = h % l.slots.len()
+    let tag: u64 = (h >> 44) | 1
+    let now: u64 = (now_ms / TICK_MS) & TIME_MASK
+    let full: u64 = l.limit.burst * PER_REQUEST
+    let ps: u64 = l.limit.per_second
+    for _ in 0..8 {
+        let old: u64 = l.slots[at].load(.Acquire)
+        let tokens: u64 = if old >> (TIME_BITS + TOKEN_BITS) != tag {
+            full
+        } else {
+            let elapsed: u64 = (now.wrapping_sub(old & TIME_MASK)) & TIME_MASK
+            std.num.min(full, ((old >> TIME_BITS) & TOKEN_MASK) + elapsed * TICK_MS * ps * PER_REQUEST / 1000)
+        }
+        if tokens < PER_REQUEST {
+            if ps == 0 { return 60 }
+            let wait_ms: u64 = ((PER_REQUEST - tokens) * 1000 + ps * PER_REQUEST - 1) / (ps * PER_REQUEST)
+            return std.num.max(1, (wait_ms + 999) / 1000)
+        }
+        let new: u64 = (tag << (TIME_BITS + TOKEN_BITS)) | ((tokens - PER_REQUEST) << TIME_BITS) | now
+        if l.slots[at].compare_exchange(old, new, .AcqRel, .Acquire).1 { return 0 }
+    }
+    // Eight writers raced on one slot: let this one through rather than spin.
+    0
+}
+
+/// The `429` answer for a client that must wait `retry_s` seconds.
+pub fn too_many_requests(retry_s: u64) -> http.Response {
+    http.Response.text(429, "429 too many requests").with_added_header("Retry-After", "$retry_s")
+}
+
+/// Milliseconds since 1970 from a `Date` header (`Date: Thu, 01 Jan 2026 00:00:00 GMT\r\n`,
+/// with or without the name), or `0` if it does not parse.
+pub fn date_ms(date: [u8]) -> u64 {
+    let text: str = std.bytes.to_str(date) ?? ""
+    let value: str = text.trim()
+    if value.starts_with("Date:") { value = value[5..].trim().clone() }
+    match http.parse_date(value) {
+        .Some(t) => if t.ns > 0i64 { t.ns.to_u64() / 1_000_000 } else { 0 },
+        .None => 0,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// WebSocket origins.
+
+/// Whether a browser on `origin` may open a WebSocket to a server reached as `host`: when the
+/// origin's host is `host` (same origin), or the origin is listed in `allowed` (or `allowed`
+/// holds `"*"`). Comparison ignores ASCII case. Requests with no `Origin` header come from
+/// programs, not browsers, and are not checked: the check stops other sites' pages from using a
+/// visitor's cookies to open sockets (cross-site WebSocket hijacking).
+pub fn origin_allowed(origin: str, host: str, allowed: [str]) -> bool {
+    for a in allowed {
+        if a == "*" || std.text.eq_ignore_ascii_case(a, origin) { return true }
+    }
+    let rest: str = if origin.starts_with("https://") { origin[8..].clone() } else if origin.starts_with("http://") { origin[7..].clone() } else { return false }
+    let end: u64 = rest.find("/") ?? rest.len()
+    let origin_host: str = rest[..end].clone()
+    !origin_host.is_empty() && std.text.eq_ignore_ascii_case(origin_host, host.trim())
+}

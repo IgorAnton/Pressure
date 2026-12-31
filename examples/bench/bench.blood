@@ -127,3 +127,28 @@ test "a warm shard serves params and query without allocating" {
 test "a warm shard serves 404s without allocating" {
     assert allocs_per_request("GET /nope/nothing HTTP/1.1\r\nHost: x\r\n\r\n") == 0
 }
+
+/// The work a rate limit adds to each request: finding the client behind one proxy and spending
+/// one request of its budget.
+pub fn bench_rate_limit(mut b: std.perf.Bencher) -> u64 {
+    let l = pressure.Limiter.new(pressure.RateLimit { per_second: 1_000_000, burst: 4000 })
+    let xff: Option<str> = .Some("198.51.100.4, 203.0.113.7")
+    let t: u64 = 1_000_000
+    let total: u64 = 0
+    while b.step() {
+        t += 1
+        total += l.admit_forwarded(xff, .None, 1, t)
+    }
+    total
+}
+
+pub fn bench_rate_limit_admit_only(mut b: std.perf.Bencher) -> u64 {
+    let l = pressure.Limiter.new(pressure.RateLimit { per_second: 1_000_000, burst: 4000 })
+    let t: u64 = 1_000_000
+    let total: u64 = 0
+    while b.step() {
+        t += 1
+        total += l.admit("203.0.113.7", t)
+    }
+    total
+}

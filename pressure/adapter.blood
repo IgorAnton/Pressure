@@ -54,7 +54,7 @@ pub fn App.open_ctx<S>(app: App<S>, mut req: http.Request) -> Ctx<S> {
     let route: u32 = owned.route_id
     let allow: str = owned.allow.clone()
     let bufs: Buffers = Buffers.new()
-    if status_in == 200u16 && route.to_u64() < app.ids.len() {
+    let c: Ctx<S> = if status_in == 200u16 && route.to_u64() < app.ids.len() {
         let ch: view Chain<S> = app.chains[app.ids[route.to_u64()].to_u64()]
         Ctx.open<S>(move owned, ch.fns, ch.len, ch.full_path, move bufs)
     } else if status_in == 405u16 && app.options.handle_method_not_allowed {
@@ -66,6 +66,8 @@ pub fn App.open_ctx<S>(app: App<S>, mut req: http.Request) -> Ctx<S> {
         let ch: view Chain<S> = app.not_found
         Ctx.open<S>(move owned, ch.fns, ch.len, "", move bufs)
     }
+    c.trust_proxies(app.options.trusted_proxies)
+    c
 }
 
 /// Turns a finished request's buffers into an `http.Response`.

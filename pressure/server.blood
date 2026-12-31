@@ -19,8 +19,9 @@ pub struct Config {
     /// Reactors for [[run_sharded]]: one per worker thread, each with its own listener
     /// (`SO_REUSEPORT`). `0` means one per available CPU. [[run]] always uses one.
     pub workers: u64 = 0,
-    /// Per-connection limits: body and head sizes, timeouts, keep-alive request count.
-    pub limits: http.Config = http.Config {},
+    /// Per-connection limits: body and head sizes, timeouts, keep-alive request count. By
+    /// default a request may pause at most 10 s between arriving chunks (slow-request attacks).
+    pub limits: http.Config = http.Config { read_progress_ms: 10_000 },
     /// Open connections held per reactor (`0` for the `http` default).
     pub max_conns: u64 = 0,
     /// How long open requests get to finish after Ctrl-C or SIGTERM.
@@ -35,6 +36,9 @@ pub struct Shard<S> {
     priv pattern: str = "",
     priv bufs: Buffers,
     priv scratch: std.bytes.Bytes,
+    /// The last `Date` seen and its time, for rate limits (servers pass a date, not a clock).
+    priv date: Vec<u8> = [],
+    priv date_ms: u64 = 0,
 }
 
 /// A shard serving `app` with an empty buffer pool.
@@ -89,6 +93,17 @@ priv fn wire_end(req: http.WireRequest) -> u64 {
 /// `Connection: close` when `close`).
 pub fn Shard.serve<S>(mut h: Shard<S>, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
     let head: http.RequestHead = req.head
+    if h.app.limiter is .Some(l) {
+        if h.date.view_of() != date {
+            h.date = date.to_vec()
+            h.date_ms = date_ms(date)
+        }
+        let wait: u64 = l.admit_forwarded(http.request_header(req, rx, "X-Forwarded-For"), http.request_header(req, rx, "X-Real-Ip"), h.app.options.trusted_proxies, h.date_ms)
+        if wait > 0 {
+            http.write_response(mut tx, too_many_requests(wait), date, close, .Full)
+            return
+        }
+    }
     let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
     let allow: str = ""
     let routed: Routed = {
@@ -177,6 +192,7 @@ pub fn Shard.serve<S>(mut h: Shard<S>, req: http.WireRequest, rx: [u8], date: [u
             Ctx.open<S>(move request, ch.fns, ch.len, "", move bufs)
         },
     }
+    c.trust_proxies(h.app.options.trusted_proxies)
     c.next(h.app.state)
     let out: Outcome = c.finish()
     let Outcome { req: done, status, bufs: used, needs_io, .. } = move out
