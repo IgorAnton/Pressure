@@ -138,3 +138,53 @@ jobs:
           test "$(curl -sk https://localhost:8443/count | wc -l | tr -d ' ')" = "5"
           kill -INT "$pid"
           wait "$pid"
+
+      - name: Fetch Pressure into a new project
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/consumer"
+          rm -rf "$dir" && mkdir -p "$dir" && cd "$dir"
+          cat > package.blood <<EOF
+          Package {
+              name: "consumer"
+              version: "0.1.0"
+              entry: "consumer.main"
+              deps: [
+                  Dep { name: "pressure", source: .Git { url: "file://$GITHUB_WORKSPACE", rev: "$GITHUB_SHA", path: "pressure" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+              ]
+              grants: [
+                  Grant { via: ["pressure", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+                  Grant { via: ["pressure", "http", "schedule"], source: .Blood, caps: [.Clock] }
+                  Grant { via: ["pressure", "tls"], source: .Blood, caps: [.Fs] }
+                  Grant { via: ["pressure", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+              ]
+          }
+          EOF
+          cat > main.blood <<'EOF'
+          namespace consumer
+
+          @derive(Copy)
+          pub struct State {}
+
+          priv fn hello(mut c: pressure.Ctx<State>, _s: State) { c.text(200, "hello") }
+
+          pub fn main() -> u8 needs { std.sys.Stdio } {
+              try {
+                  provide { std.sys.Host } {
+                      let e = pressure.Engine.new(State {})
+                      e.get("/", hello)
+                      pressure.run(e.build()?, pressure.Config { port: 18080 })?
+                  }
+                  0
+              } catch {
+                  _ => 1,
+              }
+          }
+          EOF
+          blood pkg lock
+          blood build consumer.main -o consumer
+          ./consumer & pid=$!
+          for i in $(seq 1 50); do curl -fs http://127.0.0.1:18080/ >/dev/null && break; sleep 0.1; done
+          test "$(curl -fs http://127.0.0.1:18080/)" = "hello"
+          kill -INT "$pid"
+          wait "$pid"

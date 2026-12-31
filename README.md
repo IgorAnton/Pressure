@@ -36,11 +36,12 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 Pressure needs Blood 0.0.28 and Clang 16 or newer. In your package:
 
 ```sh
-blood pkg add github:IgorAnton/Pressure@v0.2.0 --path pressure
+blood pkg add github:IgorAnton/Pressure@v0.2.1 --path pressure --caps .Clock,.Fs,.Net,.Process,.Random,.Scheduler
 ```
 
-Blood asks you to approve what Pressure's `http` dependency may touch. Add these grants to
-your `package.blood` (or `workspace.blood`), then run `blood pkg lock`:
+Blood then asks you to approve what Pressure's own dependencies may touch: it prints the grants
+and changes nothing. Add them to your `package.blood` (or `workspace.blood`), then run
+`blood pkg lock`:
 
 ```blood
 Package {
@@ -48,14 +49,14 @@ Package {
     deps: [
         Dep {
             name: "pressure"
-            source: .Git { url: "https://github.com/IgorAnton/Pressure", tag: "v0.2.0", path: "pressure" }
+            source: .Git { url: "https://github.com/IgorAnton/Pressure", tag: "v0.2.1", path: "pressure" }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
         }
     ]
     grants: [
         Grant { via: ["pressure", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Grant { via: ["pressure", "http", "schedule"], source: .Blood, caps: [.Clock] }
-        Grant { via: ["pressure", "http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["pressure", "tls"], source: .Blood, caps: [.Fs] }
         Grant { via: ["pressure", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
