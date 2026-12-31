@@ -36,7 +36,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 Pressure needs Blood 0.0.28 and Clang 16 or newer. In your package:
 
 ```sh
-blood pkg add github:IgorAnton/Pressure@v0.2.1 --path pressure --caps .Clock,.Fs,.Net,.Process,.Random,.Scheduler
+blood pkg add github:IgorAnton/Pressure@v0.2.2 --path pressure --caps .Clock,.Env,.Fs,.Net,.Process,.Random,.Scheduler,.Stdio
 ```
 
 Blood then asks you to approve what Pressure's own dependencies may touch: it prints the grants
@@ -49,8 +49,8 @@ Package {
     deps: [
         Dep {
             name: "pressure"
-            source: .Git { url: "https://github.com/IgorAnton/Pressure", tag: "v0.2.1", path: "pressure" }
-            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+            source: .Git { url: "https://github.com/IgorAnton/Pressure", tag: "v0.2.2", path: "pressure" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
     ]
     grants: [
@@ -63,8 +63,9 @@ Package {
 
 ```
 
-To use `http` types yourself (for example an `http.App` layer for [effects](#effects)), also
-add `Dep { name: "http", source: .Blood, caps: [...] }` with the same caps.
+To use `http` types yourself (for example an `http.Exchange` layer for [effects](#effects)),
+add `Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }`
+and remove the `["pressure", "http"]` grant: Blood refuses a grant for a direct dependency.
 
 ## Why it is fast
 

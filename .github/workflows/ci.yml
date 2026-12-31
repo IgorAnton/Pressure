@@ -150,10 +150,10 @@ jobs:
               version: "0.1.0"
               entry: "consumer.main"
               deps: [
-                  Dep { name: "pressure", source: .Git { url: "file://$GITHUB_WORKSPACE", rev: "$GITHUB_SHA", path: "pressure" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+                  Dep { name: "pressure", source: .Git { url: "file://$GITHUB_WORKSPACE", rev: "$GITHUB_SHA", path: "pressure" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+                  Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
               ]
               grants: [
-                  Grant { via: ["pressure", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
                   Grant { via: ["pressure", "http", "schedule"], source: .Blood, caps: [.Clock] }
                   Grant { via: ["pressure", "tls"], source: .Blood, caps: [.Fs] }
                   Grant { via: ["pressure", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
@@ -166,14 +166,38 @@ jobs:
           @derive(Copy)
           pub struct State {}
 
-          priv fn hello(mut c: pressure.Ctx<State>, _s: State) { c.text(200, "hello") }
+          priv fn hello(mut c: pressure.Ctx<State>, _s: State) { c.perform("greet", "", greeted) }
+
+          priv fn greeted(mut c: pressure.Ctx<State>, _s: State, r: Result<str, str>) {
+              c.log("greeted")
+              c.text(200, if r is .Ok(text) { text } else { "no greeting" })
+          }
+
+          layer consumer.Greeter: pressure.Effects {
+              fn perform(_op: str, _input: str) -> str fails { pressure.EffectError } { "hello" }
+          }
+
+          priv fn app() -> pressure.App<State> fails { pressure.BuildError } {
+              let e = pressure.Engine.new(State {})
+              e.options.access_log = true
+              e.get("/", hello)
+              e.build()?
+          }
+
+          layer consumer.Ex: http.Exchange needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, pressure.Effects, http.SseHub } fails { pressure.BuildError } {
+              let a: pressure.App<State> = app()?
+              fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { a.register(mut b)? }
+              fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+                  a.respond_exchange(meta, mut req)
+              }
+          }
 
           pub fn main() -> u8 needs { std.sys.Stdio } {
               try {
-                  provide { std.sys.Host } {
-                      let e = pressure.Engine.new(State {})
-                      e.get("/", hello)
-                      pressure.run(e.build()?, pressure.Config { port: 18080 })?
+                  provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, consumer.Greeter, http.SseHub.Memory(http.SseHubConfig {}), pressure.Peers.Udp } {
+                      provide { pressure.Fanout, consumer.Ex } {
+                          pressure.serve_processes(pressure.Config { port: 18080, workers: 2 })?
+                      }
                   }
                   0
               } catch {
