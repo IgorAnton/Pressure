@@ -75,6 +75,7 @@ jobs:
           blood build site.main -o site
           blood build loadgen.main -o loadgen
           blood build chat.main -o chat
+          blood build https.main -o https-demo
 
       - name: Smoke test
         run: |
@@ -125,3 +126,15 @@ jobs:
           wait "$pid"
           sleep 0.5
           test "$(pgrep -f 'chat$' | wc -l | tr -d ' ')" = "0"
+
+      - name: HTTPS smoke test
+        run: |
+          set -euo pipefail
+          ./https-demo & pid=$!
+          for i in $(seq 1 50); do curl -skf https://localhost:8443/ >/dev/null && break; sleep 0.1; done
+          curl -sk -c jar -b jar https://localhost:8443/ >/dev/null
+          curl -sk -c jar -b jar https://localhost:8443/ | grep -q "visit 2"
+          curl -skv https://localhost:8443/ 2>&1 | grep -i "TLSv1.3"
+          test "$(curl -sk https://localhost:8443/count | wc -l | tr -d ' ')" = "5"
+          kill -INT "$pid"
+          wait "$pid"

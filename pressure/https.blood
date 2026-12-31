@@ -1,0 +1,95 @@
+/// HTTPS for development: [[serve_tls]] serves the app over TLS 1.3 with `http`'s TLS
+/// server, and [[dev_certificate]] makes a self-signed certificate to try it with.
+///
+/// Blood's TLS is its own code and is marked unaudited, so in production terminate TLS in a
+/// reverse proxy (nginx, Caddy) and serve plain HTTP behind it. You choose the TLS backend by
+/// providing `tls.Unaudited` yourself, so nothing uses it by accident.
+namespace pressure
+
+/// A certificate chain and its private key, both PEM.
+pub struct TlsIdentity {
+    pub cert_pem: Vec<u8>,
+    pub key_pem: Vec<u8>,
+    /// Host names the certificate is for, matched against what clients ask for (SNI).
+    pub names: Vec<str> = ["localhost"],
+}
+
+/// Reads a PEM certificate chain and key from `cert_path` and `key_path`.
+pub fn TlsIdentity.from_files(cert_path: str, key_path: str, move names: Vec<str> = ["localhost"]) -> TlsIdentity needs { std.sys.Fs } fails { std.sys.IoError } {
+    // PEM files are small; refuse anything over 1 MiB.
+    let cert_pem: Vec<u8> = std.sys.Fs.read_regular_bounded(cert_path, 1 << 20)?.view_of().to_vec()
+    let key_pem: Vec<u8> = std.sys.Fs.read_regular_bounded(key_path, 1 << 20)?.view_of().to_vec()
+    TlsIdentity { cert_pem, key_pem, names }
+}
+
+/// A fresh P-256 private key.
+priv fn p256_key() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    loop {
+        let bytes: Vec<u8> = std.sys.Random.bytes(32)?
+        let k: [u8; 32] = [0u8; 32]
+        for i in 0..32 { k[i] = bytes[i] }
+        if tls.p256_scalar_valid(k) { return k }
+    }
+}
+
+priv fn serial() -> [u8; 16] needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes: Vec<u8> = std.sys.Random.bytes(16)?
+    let s: [u8; 16] = [0u8; 16]
+    for i in 0..16 { s[i] = bytes[i] }
+    // Positive, as DER integers for serials must be.
+    s[0] = (s[0] & 0x7Fu8) | 0x01u8
+    s
+}
+
+/// A certificate for `host` (`localhost` by default) signed by a throwaway local authority,
+/// valid from a day ago for 30 days. Browsers will warn that they don't trust it, and
+/// `curl` needs `-k` (or `--cacert` with the second certificate in `cert_pem`). For local
+/// HTTPS only.
+pub fn dev_certificate(host: str = "localhost") -> TlsIdentity needs { std.sys.Random, std.sys.Clock } fails { tls.CertWriteError, std.os.Errno } {
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let day: i64 = 86_400_000_000_000i64
+    let validity: tls.CertValidity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now.ns - day },
+        not_after: std.time.Timestamp { ns: now.ns + 30i64 * day },
+    }
+    let ca_key: [u8; 32] = p256_key()?
+    let leaf_key: [u8; 32] = p256_key()?
+    let ca: Vec<u8> = tls.cert_ca_p256(tls.CertAuthority { common_name: "Pressure development CA", key: ca_key, serial: serial()?, validity })?
+    let leaf: Vec<u8> = tls.cert_leaf_p256(host, validity, ca.view_of(), ca_key, leaf_key, serial()?)?
+    let chain: Vec<u8> = tls.cert_pem(leaf.view_of())
+    for b in tls.cert_pem(ca.view_of()) { chain.push(b) }
+    let key_pem: Vec<u8> = tls.p256_pkcs8_pem(leaf_key)?
+    TlsIdentity { cert_pem: chain, key_pem, names: [host.clone()] }
+}
+
+/// Serves the app (the provided `http.Exchange`) over HTTPS on `config.port` until Ctrl-C or
+/// SIGTERM, then drains for `config.drain_ms`. Plain routes, effects, SSE and streamed
+/// responses work; WebSocket upgrades are refused (`501`) by `http`'s TLS server, so serve
+/// WebSockets over plain [[serve_stream]] behind a TLS proxy. Needs a `tls.Tls` layer: provide
+/// `tls.Unaudited` (Blood's own TLS 1.3) to opt in.
+pub fn serve_tls(config: Config, move identity: TlsIdentity) needs { http.Exchange, http.SseHub, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict, tls.Error, tls.ServerConfigError } {
+    let signals: std.sys.SignalWatcher = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let TlsIdentity { cert_pem, key_pem, names } = move identity
+    defer { std.crypto.Wipe.wipe_in_place(mut key_pem) }
+    let id: tls.ServerIdentity = tls.ServerIdentity.from_pem(cert_pem.view_of(), key_pem.view_of(), move names)?
+    let server: tls.Server = tls.Tls.open_server(tls.ServerConfig { identities: [id], alpn: ["http/1.1"] })?
+    let (srv, handle): (http.BoundServer, http.ServerHandle) = try {
+        http.BoundServer.bind(http.ServerConfig {
+            addr: config.addr,
+            port: config.port,
+            config: config.limits,
+            max_conns: if config.max_conns == 0 { DEFAULT_MAX_CONNS } else { config.max_conns },
+            drain_ms: config.drain_ms,
+        })?
+    } catch {
+        err => {
+            tls.Tls.close_server(move server)
+            fail err
+        },
+    }
+    defer handle.release()
+    provide { http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
+        srv.run_tls_on_signals(move server, signals)?
+    }
+}

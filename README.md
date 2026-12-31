@@ -212,6 +212,28 @@ things to know:
 - **HSTS.** `e.use(pressure.hsts<State>())` tells browsers to use only HTTPS for the site
   from then on. Add it only once the site is served over HTTPS.
 
+## HTTPS for development
+
+```blood
+provide { std.sys.Host, tls.Unaudited, pressure.Effects.None, http.SseHub.Memory(http.SseHubConfig {}) } {
+    provide { my.Ex, pressure.Streaming } {
+        let id = pressure.dev_certificate("localhost")?     // or TlsIdentity.from_files(cert, key)
+        pressure.serve_tls(pressure.Config { port: 8443 }, move id)?
+    }
+}
+```
+
+`serve_tls` serves the app over TLS 1.3 using `http`'s TLS server: plain routes, effects,
+sessions, SSE and streamed responses all work, and Ctrl-C drains it. `dev_certificate` makes
+a P-256 certificate signed by a throwaway local authority, valid for 30 days, so browsers warn
+and `curl` needs `-k`. WebSocket upgrades over TLS are refused (`501`) by `http`'s TLS server.
+`examples/https` counts visits in a session and streams a response over HTTPS; CI checks it
+negotiates TLS 1.3.
+
+This is for development. Blood's TLS is its own code and is marked unaudited, and the
+`tls.Unaudited` you provide says so. In production, terminate TLS in a reverse proxy and serve
+plain HTTP (with `serve_stream` or `serve_processes`) behind it.
+
 ## Cookies, sessions and passwords
 
 ```blood
@@ -422,6 +444,7 @@ examples/hello     a small JSON + HTML app        blood build hello.main -o hell
 examples/multicore one worker per CPU             blood build multicore.main -o multicore.exe
 examples/site      static files, effects, live SSE feed, streamed export   blood build site.main -o site.exe, run in examples/site
 examples/chat      WebSocket chat rooms, one process per core   blood build chat.main -o chat.exe, run in examples/chat
+examples/https     HTTPS with a dev certificate, sessions, streaming   blood build https.main -o https.exe
 examples/bench     benchmarks + zero-allocation tests   blood bench examples/bench
 examples/loadgen   a keep-alive load generator    loadgen <port> <path> <conns> <reqs-per-conn>
 ```

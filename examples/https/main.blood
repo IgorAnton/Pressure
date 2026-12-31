@@ -1,0 +1,72 @@
+/// HTTPS for development: a self-signed certificate, a session that counts visits, and a
+/// streamed response, served over TLS 1.3. Blood's TLS is unaudited; in production put a TLS
+/// proxy in front of plain HTTP instead.
+namespace https
+
+@derive(Copy)
+pub struct State {}
+
+/// Counts this browser's visits in its session.
+priv fn home(mut c: pressure.Ctx<State>, _s: State) {
+    let n: u64 = (std.num.parse_u64(c.session("visits") ?? "0") ?? 0) + 1
+    let _ = c.session_set("visits", "$n")
+    c.text(200, "hello over HTTPS: visit $n\n")
+}
+
+/// Streams five lines, one step at a time.
+priv fn count(mut c: pressure.Ctx<State>, _s: State) { c.stream("text/plain; charset=utf-8", "1") }
+
+priv fn count_step(mut c: pressure.Ctx<State>, _s: State) {
+    let i: u64 = std.num.parse_u64(c.cursor()) ?? 5
+    c.write("line $i\n")
+    if i >= 5 { return c.end_stream() }
+    c.set_cursor("${i + 1}")
+}
+
+pub fn app(secret: str) -> pressure.App<State> fails { pressure.BuildError } {
+    let e = pressure.Engine.new(State {})
+    e.secret(pressure.Secret { key: secret.clone() })
+    e.use(pressure.secure_headers<State>())
+    e.use(pressure.hsts<State>())
+    e.get("/", home)
+    e.stream("/count", count, count_step)
+    e.build()?
+}
+
+/// The app secret: `APP_SECRET`, or a random one for this run (sessions then end on restart).
+priv fn secret() -> str needs { std.sys.Env, std.sys.Random } fails { std.os.Errno } {
+    let s: str = std.sys.Env.var("APP_SECRET") ?? ""
+    if s.len() >= pressure.MIN_SECRET_BYTES { return s }
+    pressure.random_token(32)?
+}
+
+layer https.Ex: http.Exchange needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, pressure.Effects, http.SseHub } fails { pressure.BuildError, std.os.Errno } {
+    let key: str = secret()?
+    let a: pressure.App<State> = app(key)?
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { a.register(mut b)? }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        a.respond_exchange(meta, mut req)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        provide { std.sys.Host, tls.Unaudited, pressure.Effects.None, http.SseHub.Memory(http.SseHubConfig {}) } {
+            provide { https.Ex, pressure.Streaming } {
+                let id: pressure.TlsIdentity = pressure.dev_certificate("localhost")?
+                std.sys.Stdio.eprintln("https on https://localhost:8443 (self-signed: curl -k, or accept the browser warning)")
+                pressure.serve_tls(pressure.Config { port: 8443 }, move id)?
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("server error: ${kind} ${path}")
+            1
+        },
+        _ => {
+            std.sys.Stdio.eprintln("could not start the HTTPS server")
+            1
+        },
+    }
+}
