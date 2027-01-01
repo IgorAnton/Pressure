@@ -36,7 +36,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 Pressure needs Blood 0.0.28 and Clang 16 or newer. In your package:
 
 ```sh
-blood pkg add github:IgorAnton/Pressure@v0.3.0 --path pressure --caps .Clock,.Env,.Fs,.Net,.Process,.Random,.Scheduler,.Stdio
+blood pkg add github:IgorAnton/Pressure@v0.4.0 --path pressure --caps .Clock,.Env,.Fs,.Net,.Process,.Random,.Scheduler,.Stdio
 ```
 
 Blood then asks you to approve what Pressure's own dependencies may touch: it prints the grants
@@ -49,7 +49,7 @@ Package {
     deps: [
         Dep {
             name: "pressure"
-            source: .Git { url: "https://github.com/IgorAnton/Pressure", tag: "v0.3.0", path: "pressure" }
+            source: .Git { url: "https://github.com/IgorAnton/Pressure", tag: "v0.4.0", path: "pressure" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
     ]
@@ -268,6 +268,29 @@ fn remember(mut c: pressure.Ctx<State>, _s: State) {
   `pressure.token_digest(token)` (SHA-256, to store instead of the token).
   `pressure/secure_tests.blood` has a login that checks the password in an effect and keeps
   the user in the session.
+- **Log-in throttling.** `pressure.Throttle` allows a fixed number of tries per name (an
+  account, an email address), then locks it. It needs no client address, so it works without
+  a trusted proxy and stops guessing spread over many addresses:
+
+  ```blood
+  // In the Effects layer:
+  let throttle: pressure.Throttle = pressure.Throttle.new(pressure.ThrottleConfig {})?
+
+  // In log-in, before checking the password:
+  let wait: u64 = throttle.attempt(name, pressure.now_ms())
+  if wait > 0 { fail pressure.EffectError { message: "too many tries; wait $wait s" } }
+  if !pressure.verify_password(password, stored) { fail ... }
+  throttle.succeeded(name)
+  ```
+
+  By default a name gets 5 tries, then stays locked for 5 minutes after the last one, so a
+  guesser gets 5 tries every 5 minutes. `attempt` counts the try before the password is checked,
+  so tries sent in parallel can't get past the limit. The table is fixed-size and lock-free
+  (8 bytes per slot, 65,536 slots), and hashed with a secret random key, so nobody can work out
+  which names share a slot. A locked slot stays locked for every name in it: a collision can
+  lock out an innocent name, but never unlock a guessed one. Anyone can lock an account by
+  guessing wrong on purpose, which is the usual cost of account lockouts. Each process keeps its
+  own table.
 
 Cookies and sessions use `std.crypto`, Blood's own pure implementation. Password hashing goes
 through the `crypto.Crypto` service, so you choose the backend where you provide it:

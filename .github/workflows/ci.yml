@@ -61,7 +61,7 @@ jobs:
       - name: Fuzz (20 s per target)
         if: runner.os == 'Linux'
         run: |
-          for k in "websocket frames" "websocket fragments" "forwarded events" "internal requests" "internal request injection" "forwarded addresses" "rate limits" "cookies" "session data" "forms"; do
+          for k in "websocket frames" "websocket fragments" "forwarded events" "internal requests" "internal request injection" "forwarded addresses" "rate limits" "cookies" "session data" "forms" "throttle"; do
             blood test pressure -k "fuzz $k" --fuzz 20s --engine vm
           done
       - name: Lint

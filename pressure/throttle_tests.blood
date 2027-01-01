@@ -1,0 +1,124 @@
+namespace pressure
+
+priv fn test_throttle(attempts: u64, lockout_s: u64, slots: u64) -> Throttle {
+    Throttle.with_key(ThrottleConfig { attempts, lockout_s, slots }, std.bytes.of_str("throttle tests throttle tests 32"))
+}
+
+test "a name gets its tries, is locked, and starts over after the lockout" {
+    let t: Throttle = test_throttle(3, 60, 1024)
+    let at: u64 = 1_700_000_000_000
+    assert t.attempt("ada", at) == 0 && t.attempt("ada", at + 1_000) == 0 && t.attempt("ada", at + 2_000) == 0
+    // Locked for 60 s after the last allowed try.
+    assert t.attempt("ada", at + 2_000) == 60
+    assert t.attempt("ada", at + 31_000) == 31
+    assert t.attempt("ada", at + 61_999) == 1
+    // Locked tries aren't counted, and don't extend the lockout.
+    assert t.attempt("ada", at + 62_000) == 0
+    assert t.attempt("ada", at + 62_000) == 0 && t.attempt("ada", at + 62_000) == 0
+    assert t.attempt("ada", at + 62_000) == 60
+}
+
+test "a right password forgets the tries, and names are counted apart" {
+    let t: Throttle = test_throttle(2, 300, 65_536)
+    let at: u64 = 1_700_000_000_000
+    assert t.slot("ada") != t.slot("bob")
+    assert t.attempt("ada", at) == 0
+    t.succeeded("ada")
+    assert t.attempt("ada", at) == 0 && t.attempt("ada", at) == 0
+    assert t.attempt("ada", at) > 0
+    // bob isn't affected, and his success doesn't unlock ada.
+    assert t.attempt("bob", at) == 0
+    t.succeeded("bob")
+    assert t.attempt("ada", at) > 0
+    // Unused tries are forgotten after the lockout period.
+    let u: Throttle = test_throttle(2, 300, 65_536)
+    assert u.attempt("eve", at) == 0
+    assert u.attempt("eve", at + 300_000) == 0 && u.attempt("eve", at + 300_000) == 0
+    assert u.attempt("eve", at + 300_000) > 0
+}
+
+test "a locked slot stays locked for any name that shares it" {
+    // One slot: every name collides.
+    let t: Throttle = test_throttle(2, 60, 1)
+    let at: u64 = 1_700_000_000_000
+    assert t.attempt("ada", at) == 0 && t.attempt("ada", at) == 0
+    assert t.attempt("mallory", at) > 0
+    t.succeeded("mallory")
+    assert t.attempt("ada", at) > 0
+    // Before the lock, another name takes the slot over and counts from zero.
+    let u: Throttle = test_throttle(3, 60, 1)
+    assert u.attempt("ada", at) == 0
+    assert u.attempt("bob", at) == 0 && u.attempt("bob", at) == 0 && u.attempt("bob", at) == 0
+    assert u.attempt("bob", at) > 0
+}
+
+/// Two hundred tries, racing the other tasks; how many were allowed.
+priv fn race_tries(t: Throttle, at: u64) -> u64 {
+    let n: u64 = 0
+    for _ in 0..200 { if t.attempt("ada", at) == 0 { n += 1 } }
+    n
+}
+
+test "tries sent in parallel never get past the limit" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t: Throttle = test_throttle(5, 60, 16)
+        let allowed: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let at: u64 = 1_700_000_000_000
+        scope {
+            let t0 = fork { race_tries(t, at) }
+            let t1 = fork { race_tries(t, at) }
+            let t2 = fork { race_tries(t, at) }
+            let t3 = fork { race_tries(t, at) }
+            let t4 = fork { race_tries(t, at) }
+            let t5 = fork { race_tries(t, at) }
+            let t6 = fork { race_tries(t, at) }
+            let t7 = fork { race_tries(t, at) }
+            let n: u64 = std.tasks.Task.join_ok(move t0) + std.tasks.Task.join_ok(move t1) + std.tasks.Task.join_ok(move t2) + std.tasks.Task.join_ok(move t3) + std.tasks.Task.join_ok(move t4) + std.tasks.Task.join_ok(move t5) + std.tasks.Task.join_ok(move t6) + std.tasks.Task.join_ok(move t7)
+            let _ = allowed.fetch_add(n, .AcqRel)
+        }
+        assert allowed.load(.Acquire) == 5
+    }
+}
+
+test "the throttle matches a simple model over random tries" {
+    verify.property(seed: 2607, trials: 1500) { mut t => throttle_trial(mut t) }
+}
+
+/// One trial: random tries, successes and clock steps on three names in separate slots, checked
+/// against a per-name model of tries and lock time.
+priv fn throttle_trial(mut tape: std.Tape) -> bool {
+    let attempts: u64 = 1 + tape.pick(6)
+    let lockout: u64 = 1 + tape.pick(120)
+    let t: Throttle = test_throttle(attempts, lockout, 64)
+    let names: [str; 3] = ["ada", "bob", "eve"]
+    if t.slot("ada") == t.slot("bob") || t.slot("bob") == t.slot("eve") || t.slot("ada") == t.slot("eve") {
+        return false
+    }
+    let tries: [u64; 3] = [0, 0, 0]
+    let last: [u64; 3] = [0, 0, 0]
+    let now_s: u64 = 1_700_000_000
+    for _ in 0..40 {
+        let n: u64 = tape.pick(3)
+        match tape.pick(4) {
+            0 => now_s += tape.pick(lockout * 2),
+            1 => {
+                t.succeeded(names[n])
+                tries[n] = 0
+            },
+            _ => {
+                let idle: u64 = now_s - last[n]
+                let live: bool = tries[n] > 0 && idle < lockout
+                let expect: u64 = if live && tries[n] >= attempts { lockout - idle } else { 0 }
+                if t.attempt(names[n], now_s * 1000) != expect { return false }
+                if expect == 0 {
+                    tries[n] = if live { tries[n] + 1 } else { 1 }
+                    last[n] = now_s
+                }
+            },
+        }
+    }
+    true
+}
+
+@tag("fuzz")
+test "fuzz throttle" (seed: u64, mut t: std.Tape) { assert throttle_trial(mut t) }

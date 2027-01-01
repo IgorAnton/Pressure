@@ -1,0 +1,119 @@
+/// Throttling by name: a fixed number of tries for each key (an account name, an email address),
+/// then a lockout. Unlike [[RateLimit]] it needs no client address, so it works without a trusted
+/// proxy, and it stops password guessing spread over many addresses.
+///
+/// ```blood
+/// layer App.Accounts: pressure.Effects needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock } fails { ... } {
+///     let throttle: pressure.Throttle = pressure.Throttle.new(pressure.ThrottleConfig {})?
+///     fn perform(op: str, input: str) -> str fails { pressure.EffectError } {
+///         // In log-in:
+///         let wait: u64 = throttle.attempt(name, pressure.now_ms())
+///         if wait > 0 { fail pressure.EffectError { message: "too many tries; wait $wait s" } }
+///         if !pressure.verify_password(password, stored) { fail ... }
+///         throttle.succeeded(name)
+///     }
+/// }
+/// ```
+///
+/// [[Throttle.attempt]] counts the try before the password is checked, so tries sent in parallel
+/// can't all slip past a check that hasn't seen the others yet. The table is lock-free and
+/// fixed-size (8 bytes per slot), keyed by a secret random hash, so nobody can work out which
+/// names share a slot. A locked slot stays locked for every name that lands in it: a collision
+/// can lock out an innocent name, but never unlock a guessed one. Each process keeps its own
+/// table, so with [[serve_processes]] the tries allowed are per worker.
+namespace pressure
+
+/// How many tries, and how long a lockout lasts.
+@derive(Copy, Show)
+pub struct ThrottleConfig {
+    /// Tries allowed before a key is locked, 1 to 255.
+    pub attempts: u64 = 5,
+    /// How long a key stays locked after its last allowed try, in seconds. A key left alone for
+    /// this long starts over.
+    pub lockout_s: u64 = 300,
+    /// Table size. Each slot takes 8 bytes.
+    pub slots: u64 = 65_536,
+}
+
+/// A table of tries by key. Share one across requests (put it in a layer's `let`).
+pub struct Throttle {
+    pub config: ThrottleConfig,
+    priv key: [u8; 32],
+    priv slots: Vec<std.sync.Atomic<u64>>,
+}
+
+// A slot holds tag (24 bits) | tries (8 bits) | time of the last allowed try in seconds (32 bits).
+priv const THROTTLE_TIME_MASK: u64 = 0xffff_ffff
+priv const THROTTLE_TRIES_MASK: u64 = 0xff
+
+/// A throttle keyed with 32 random bytes.
+pub fn Throttle.new(config: ThrottleConfig) -> Throttle needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes: Vec<u8> = std.sys.Random.bytes(32)?
+    Throttle.with_key(config, bytes)
+}
+
+/// A throttle keyed with `key` (its first 32 bytes): for tests, where the slots must repeat.
+pub fn Throttle.with_key(config: ThrottleConfig, key: [u8]) -> Throttle {
+    let k: [u8; 32] = [0u8; 32]
+    for i in 0..std.num.min(32, key.len()) { k[i] = key[i] }
+    let c: ThrottleConfig = config
+    c.attempts = std.num.max(1, std.num.min(c.attempts, THROTTLE_TRIES_MASK))
+    c.lockout_s = std.num.max(1, std.num.min(c.lockout_s, 86_400 * 365))
+    c.slots = std.num.max(1, c.slots)
+    let slots: Vec<std.sync.Atomic<u64>> = []
+    for _ in 0..c.slots { slots.push(std.sync.Atomic.new(0u64)) }
+    Throttle { config: c, key: k, slots }
+}
+
+/// The slot and tag for `name`.
+priv fn Throttle.place(t: Throttle, name: str) -> (u64, u64) {
+    let mac: [u8; 32] = std.crypto.hmac_sha256(t.key, std.bytes.of_str(name))
+    let h: u64 = 0
+    for i in 0..8 { h = (h << 8) | mac[i].to_u64() }
+    (h % t.slots.len(), ((h >> 40) & 0xff_ffff) | 1)
+}
+
+/// Counts one try for `name` at `now_ms` (wall-clock milliseconds). `0` means go ahead: check the
+/// password, then call [[Throttle.succeeded]] if it was right. Otherwise `name` is locked, and
+/// this is how many seconds until it may try again; the try isn't counted.
+pub fn Throttle.attempt(t: Throttle, name: str, now_ms: u64) -> u64 {
+    let place: (u64, u64) = t.place(name)
+    let at: u64 = place.0
+    let tag: u64 = place.1
+    let now: u64 = (now_ms / 1000) & THROTTLE_TIME_MASK
+    let max: u64 = t.config.attempts
+    let lockout: u64 = t.config.lockout_s
+    for _ in 0..64 {
+        let old: u64 = t.slots[at].load(.Acquire)
+        let idle: u64 = now.wrapping_sub(old & THROTTLE_TIME_MASK) & THROTTLE_TIME_MASK
+        let live: bool = old != 0 && idle < lockout
+        let tries: u64 = (old >> 32) & THROTTLE_TRIES_MASK
+        // Locked, whichever name locked it: a collision must never open a locked slot.
+        if live && tries >= max { return lockout - idle }
+        let base: u64 = if live && old >> 40 == tag { tries } else { 0 }
+        let new: u64 = (tag << 40) | ((base + 1) << 32) | now
+        if t.slots[at].compare_exchange(old, new, .AcqRel, .Acquire).1 { return 0 }
+    }
+    // Sixty-four writers raced on one slot: refuse rather than let a try through uncounted.
+    lockout
+}
+
+/// Forgets `name`'s tries after a right password.
+pub fn Throttle.succeeded(t: Throttle, name: str) {
+    let place: (u64, u64) = t.place(name)
+    let at: u64 = place.0
+    for _ in 0..64 {
+        let old: u64 = t.slots[at].load(.Acquire)
+        if old >> 40 != place.1 { return }
+        if t.slots[at].compare_exchange(old, 0u64, .AcqRel, .Acquire).1 { return }
+    }
+}
+
+/// The wall clock in milliseconds, for [[Throttle.attempt]] in an effects layer.
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let wall: std.time.Timestamp = std.sys.Clock.wall()
+    if wall.ns > 0i64 { wall.ns.to_u64() / 1_000_000 } else { 0 }
+}
+
+/// The slot `name` uses: names with the same slot share their tries.
+pub fn Throttle.slot(t: Throttle, name: str) -> u64 { t.place(name).0 }
