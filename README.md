@@ -36,7 +36,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 Pressure needs Blood 0.0.28 and Clang 16 or newer. In your package:
 
 ```sh
-blood pkg add github:IgorAnton/Pressure@v0.2.2 --path pressure --caps .Clock,.Env,.Fs,.Net,.Process,.Random,.Scheduler,.Stdio
+blood pkg add github:IgorAnton/Pressure@v0.3.0 --path pressure --caps .Clock,.Env,.Fs,.Net,.Process,.Random,.Scheduler,.Stdio
 ```
 
 Blood then asks you to approve what Pressure's own dependencies may touch: it prints the grants
@@ -49,7 +49,7 @@ Package {
     deps: [
         Dep {
             name: "pressure"
-            source: .Git { url: "https://github.com/IgorAnton/Pressure", tag: "v0.2.2", path: "pressure" }
+            source: .Git { url: "https://github.com/IgorAnton/Pressure", tag: "v0.3.0", path: "pressure" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
     ]
@@ -106,8 +106,9 @@ no `SO_REUSEPORT`, so multi-core serving only applies on Linux and macOS.
 | 404 / 405 handlers | `e.no_route(h)` / `e.no_method(h)` |
 | Path and query params | `c.param("id")`, `c.query("q")`, `c.default_query("q", "x")` |
 | Headers, cookies, client IP | `c.header(..)`, `c.cookie(..)`, `c.client_ip()` |
-| Bind a JSON body | `let v: T = c.bind_json<S, T>()?` |
-| Write a response | `c.json`, `c.text`, `c.html`, `c.data`, `c.redirect` |
+| Bind a JSON body or a form | `let v: T = c.bind_json<S, T>()?` / `c.bind_form<S, T>()?` |
+| Run an effect | `c.perform_op(op, input, then)` with a typed `pressure.Op<I, O>` ([Effects](#effects)) |
+| Write a response | `c.json`, `c.text`, `c.html`, `c.data`, `c.redirect`, `c.see_other` |
 | Control the chain | `c.next(s)`, `c.abort()`, `c.abort_with_status(401)` |
 | Request-scoped keys | `c.set("k", "v")` / `c.get("k")` |
 | In-memory testing | `pressure.Shard.new(app).call(.Get, "/path")` |
@@ -329,6 +330,74 @@ Effects are swappable: tests provide a fake `Effects` layer and `std.sys.MemFs`,
 database or disk (see `pressure/effects_tests.blood`). The pure runtimes (`run`, `run_worker`)
 answer `500` for a route that asks for `send_file` or `perform`. `examples/site` is a complete
 notes app built this way.
+
+### Typed effects
+
+`perform` passes text. A `pressure.Op<I, O>` names an operation together with the JSON types it
+takes and answers with. Handlers and the effects layer share it, so both sides agree on the
+types, and a mismatch is a compile error instead of a runtime decode failure:
+
+```blood
+@derive(std.Json)
+pub struct NewTodo { pub user: i64, pub text: str }
+
+pub fn add_todo() -> pressure.Op<NewTodo, pressure.Done> { pressure.Op.new("todo.add") }
+pub fn list_todos() -> pressure.Op<Owner, Vec<Todo>> { pressure.Op.new("todo.list") }
+
+// A handler performs it and decodes the answer:
+fn home(mut c: pressure.Ctx<State>, _s: State) {
+    c.perform_op(list_todos(), Owner { user: 1 }, show)
+}
+
+fn show(mut c: pressure.Ctx<State>, _s: State, r: Result<str, str>) {
+    match list_todos().result(r) {       // Result<Vec<Todo>, str>
+        .Ok(todos) => c.json(200, todos),
+        .Err(msg) => c.text(500, msg),
+    }
+}
+
+// The effects layer decodes the input and encodes the answer:
+fn perform(op: str, input: str) -> str fails { pressure.EffectError } {
+    if list_todos().is(op) { return list_todos().answer(load(list_todos().input(input)?)?) }
+    if add_todo().is(op) { return add_todo().answer(insert(add_todo().input(input)?)?) }
+    fail pressure.EffectError { message: "no effect named $op" }
+}
+```
+
+`pressure.Done` is the answer of an operation with nothing to return. An answer that doesn't
+decode as `O` reaches the handler as `.Err("bad answer from todo.list: ...")`.
+
+## Forms
+
+For HTML form posts (`application/x-www-form-urlencoded`):
+
+| In a handler | What it does |
+|---|---|
+| `c.bind_form<State, T>()` | decodes the form as `T`, whose fields are `str` or `Option<str>`; a missing required field fails `BindError`; the first of a repeated field wins; at most 64 fields |
+| `c.post_form("name")` | one field, or `None` |
+| `c.see_other("/path")` | answers `303 See Other`, which sends the browser there with a GET: the answer to a form post |
+| `c.flash("Saved.")` | keeps a message in the session for the next page (needs `e.secret`) |
+| `c.take_flash()` | that message, or `""`, and forgets it |
+
+```blood
+@derive(std.Json)
+pub struct TodoForm { pub text: str }
+
+fn add(mut c: pressure.Ctx<State>, _s: State) {
+    let form: TodoForm = c.bind_form<State, TodoForm>() catch {
+        pressure.BindError { .. } => return c.see_other("/"),
+    }
+    if form.text.trim().is_empty() {
+        let _ = c.flash("A todo needs some text.")
+        return c.see_other("/")
+    }
+    c.perform_op(add_todo(), NewTodo { user: 1, text: form.text.trim() }, added)
+}
+```
+
+The forms are still plain HTML. Cross-origin protection refuses posts from other sites, so they
+need no CSRF tokens. [pressure-todo](https://github.com/IgorAnton/pressure-todo) is a complete
+app built with typed effects, forms and sessions on SQLite.
 
 ## Live updates (Server-Sent Events)
 

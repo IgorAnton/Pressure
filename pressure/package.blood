@@ -1,6 +1,6 @@
 Package {
     name: "pressure"
-    version: "0.2.2"
+    version: "0.3.0"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
