@@ -1,0 +1,129 @@
+/// Typed effects and form helpers.
+///
+/// An [[Op]] names one operation of your [[Effects]] layer together with the JSON types it takes
+/// and answers with. Handlers and the layer share it, so both sides agree on the types:
+///
+/// ```blood
+/// pub fn add_todo() -> pressure.Op<NewTodo, pressure.Done> { pressure.Op.new("todo.add") }
+///
+/// // In a handler:
+/// c.perform_op(add_todo(), NewTodo { text }, added)
+///
+/// priv fn added(mut c: pressure.Ctx<State>, _s: State, r: Result<str, str>) {
+///     match add_todo().result(r) {
+///         .Ok(_) => c.see_other("/"),
+///         .Err(msg) => c.text(500, msg),
+///     }
+/// }
+///
+/// // In the Effects layer:
+/// fn perform(op: str, input: str) -> str fails { pressure.EffectError } {
+///     if add_todo().is(op) { return add_todo().answer(insert(add_todo().input(input)?)?) }
+///     fail pressure.EffectError { message: "no effect named $op" }
+/// }
+/// ```
+namespace pressure
+
+/// One effect operation: its `name`, the type `I` it takes and the type `O` it answers with,
+/// both sent as JSON.
+pub struct Op<I: std.Json, O: std.Json> {
+    pub name: str,
+}
+
+/// The answer of an operation that has nothing to say beyond succeeding.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Done {}
+
+pub fn Op.new<I: std.Json, O: std.Json>(name: str) -> Op<I, O> { Op { name: name.clone() } }
+
+/// Whether `op` (the name [[Effects]] receives) is this operation.
+pub fn Op.is<I: std.Json, O: std.Json>(o: Op<I, O>, op: str) -> bool { o.name == op }
+
+/// Decodes the input [[Effects]] received. Fails [[EffectError]] when it isn't an `I`.
+pub fn Op.input<I: std.Json, O: std.Json>(o: Op<I, O>, input: str) -> I fails { EffectError } {
+    std.json.decode<I>(input) catch {
+        e => fail EffectError { message: "bad input for ${o.name}: ${std.text.show(e)}" },
+    }
+}
+
+/// Encodes the answer for [[Effects]] to return.
+pub fn Op.answer<I: std.Json, O: std.Json>(_o: Op<I, O>, value: O) -> str { std.json.encode(value) }
+
+/// The continuation's `r`, decoded: the answer, or the operation's failure message. An answer
+/// that isn't an `O` is an `.Err` too.
+pub fn Op.result<I: std.Json, O: std.Json>(o: Op<I, O>, r: Result<str, str>) -> Result<O, str> {
+    match r {
+        .Ok(text) => try { .Ok(std.json.decode<O>(text)?) } catch {
+            e => .Err("bad answer from ${o.name}: ${std.text.show(e)}"),
+        },
+        .Err(message) => .Err(message.clone()),
+    }
+}
+
+/// Runs operation `o` with `input`, like [[Ctx.perform]]: `then` gets the result, and
+/// [[Op.result]] decodes it.
+pub fn Ctx.perform_op<S, I: std.Json, O: std.Json>(mut c: Ctx<S>, o: Op<I, O>, input: I, then: fn(mut Ctx<S>, S, Result<str, str>)) {
+    c.perform(o.name, std.json.encode(input), then)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Forms
+// ---------------------------------------------------------------------------------------------
+
+/// The most fields [[Ctx.bind_form]] reads.
+pub const MAX_FORM_FIELDS: u64 = 64
+
+/// Decodes an `application/x-www-form-urlencoded` body (an HTML form post) as `T`, whose fields
+/// are `str` or `Option<str>`: each form field becomes the field of the same name. A repeated
+/// field keeps its first value. Fails [[BindError]] when a required field is missing, the body
+/// isn't a form, or it has more than [[MAX_FORM_FIELDS]] fields.
+pub fn Ctx.bind_form<S, T: std.Json>(c: Ctx<S>) -> T fails { BindError } {
+    let raw: str = std.bytes.to_str(c.req.body_bytes()) catch {
+        std.Malformed { .. } => fail BindError { message: "body is not UTF-8" },
+    }
+    decode_form<T>(raw)?
+}
+
+/// [[Ctx.bind_form]] on a body you already have.
+pub fn decode_form<T: std.Json>(raw: str) -> T fails { BindError } {
+    let keys: Vec<str> = []
+    let json: str = "{"
+    let at: u64 = 0
+    loop {
+        let p: std.url.Param = std.url.next_param(raw, mut at) catch {
+            NotFound {} => break,
+            std.Malformed { .. } => fail BindError { message: "body is not a form" },
+        }
+        if keys.contains(p.key) { continue }
+        if keys.len() >= MAX_FORM_FIELDS { fail BindError { message: "a form has at most $MAX_FORM_FIELDS fields" } }
+        if !keys.is_empty() { json.push(",") }
+        json.push(std.json.encode(p.key))
+        json.push(":")
+        json.push(std.json.encode(p.value))
+        keys.push(move p.key)
+    }
+    json.push("}")
+    std.json.decode<T>(json) catch {
+        e => fail BindError { message: std.text.show(e) },
+    }
+}
+
+/// The session key [[Ctx.flash]] uses.
+pub const FLASH_KEY: str = "flash"
+
+/// Keeps `message` in the session for the next page to show with [[Ctx.take_flash]]: the
+/// message after a redirect. Needs a session ([[Engine.secret]]); returns `false` without one.
+pub fn Ctx.flash<S>(mut c: Ctx<S>, message: str) -> bool { c.session_set(FLASH_KEY, message) }
+
+/// The message [[Ctx.flash]] left, or "", and forgets it.
+pub fn Ctx.take_flash<S>(mut c: Ctx<S>) -> str {
+    let f: str = c.session(FLASH_KEY) ?? ""
+    if !f.is_empty() { c.session_remove(FLASH_KEY) }
+    f
+}
+
+/// Answers `303 See Other` to `location`, which sends a browser there with a GET: the answer to
+/// a form post. An invalid location (with a line break, say) answers `500` instead.
+pub fn Ctx.see_other<S>(mut c: Ctx<S>, location: str) {
+    if !c.redirect(303, location) { c.text(500, "invalid redirect") }
+}

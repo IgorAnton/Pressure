@@ -545,3 +545,51 @@ test "fuzz cookies" (seed: u64, mut t: std.Tape) { assert cookie_trial(mut t) }
 
 @tag("fuzz")
 test "fuzz session data" (seed: u64, mut t: std.Tape) { assert pairs_trial(mut t) }
+
+// ---------------------------------------------------------------------------------------------
+// Forms.
+
+@derive(std.Json)
+pub struct FuzzForm {
+    pub a: Option<str>,
+    pub b: Option<str>,
+}
+
+/// `s` percent-encoded byte by byte: the strictest encoding a browser could send.
+priv fn percent(s: str) -> str {
+    let hex: str = "0123456789ABCDEF"
+    let out: str = ""
+    for i in 0..s.len() {
+        let b: u64 = s.byte(i).to_u64()
+        out.push("%${hex[b / 16..b / 16 + 1]}${hex[b % 16..b % 16 + 1]}")
+    }
+    out
+}
+
+/// One trial of "forms": any fields, encoded, decode to the first value of each, and junk never
+/// traps.
+priv fn form_trial(mut t: std.Tape) -> bool {
+    let names: [str; 3] = ["a", "b", "c"]
+    let parts: Vec<str> = []
+    let first_a: Option<str> = .None
+    let first_b: Option<str> = .None
+    for _ in 0..t.pick(8) {
+        let k: str = names[t.pick(3)].clone()
+        let v: str = t.utf8(24)
+        if k == "a" && first_a is .None { first_a = .Some(v.clone()) }
+        if k == "b" && first_b is .None { first_b = .Some(v.clone()) }
+        parts.push("$k=${if t.bool() { percent(v) } else { percent(v).replace("%20", "+") }}")
+    }
+    let body: str = std.text.join(parts, "&")
+    let decoded: Result<FuzzForm, BindError> = try decode_form<FuzzForm>(body)
+    let junk: Result<FuzzForm, BindError> = try decode_form<FuzzForm>(t.ascii(120))
+    let _ = junk is .Ok(_)
+    decoded is .Ok(f) && f.a == first_a && f.b == first_b
+}
+
+test "form fields decode exactly, and junk never breaks decoding" {
+    verify.property(seed: 1867, trials: 3000) { mut t => form_trial(mut t) }
+}
+
+@tag("fuzz")
+test "fuzz forms" (seed: u64, mut t: std.Tape) { assert form_trial(mut t) }

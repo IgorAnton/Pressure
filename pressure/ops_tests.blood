@@ -1,0 +1,180 @@
+namespace pressure.ops_tests
+
+@derive(Copy)
+pub struct State {}
+
+@derive(std.Json)
+pub struct NewNote {
+    pub text: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Note {
+    pub id: i64,
+    pub text: str,
+}
+
+@derive(std.Json)
+pub struct Signup {
+    pub name: str,
+    pub password: str,
+    pub invite: Option<str>,
+}
+
+pub fn add_note() -> pressure.Op<NewNote, Note> { pressure.Op.new("notes.add") }
+
+pub fn clear_notes() -> pressure.Op<pressure.Done, pressure.Done> { pressure.Op.new("notes.clear") }
+
+/// Answers a note that isn't a `Note`, to check answers are decoded.
+pub fn broken_note() -> pressure.Op<NewNote, Note> { pressure.Op.new("notes.broken") }
+
+priv fn add(mut c: pressure.Ctx<State>, _s: State) {
+    let n: NewNote = c.bind_form<State, NewNote>() catch {
+        pressure.BindError { message } => return c.text(400, message),
+    }
+    c.perform_op(add_note(), n, added)
+}
+
+priv fn added(mut c: pressure.Ctx<State>, _s: State, r: Result<str, str>) {
+    match add_note().result(r) {
+        .Ok(note) => c.json(200, note),
+        .Err(msg) => c.text(500, msg),
+    }
+}
+
+priv fn broken(mut c: pressure.Ctx<State>, _s: State) {
+    c.perform_op(broken_note(), NewNote { text: "x" }, broken_done)
+}
+
+priv fn broken_done(mut c: pressure.Ctx<State>, _s: State, r: Result<str, str>) {
+    match broken_note().result(r) {
+        .Ok(_) => c.text(200, "decoded"),
+        .Err(msg) => c.text(500, msg),
+    }
+}
+
+priv fn clear(mut c: pressure.Ctx<State>, _s: State) {
+    c.perform_op(clear_notes(), pressure.Done {}, cleared)
+}
+
+priv fn cleared(mut c: pressure.Ctx<State>, _s: State, r: Result<str, str>) {
+    match clear_notes().result(r) {
+        .Ok(_) => c.see_other("/"),
+        .Err(msg) => c.text(500, msg),
+    }
+}
+
+priv fn signup(mut c: pressure.Ctx<State>, _s: State) {
+    let s: Signup = c.bind_form<State, Signup>() catch {
+        pressure.BindError { message } => return c.text(400, message),
+    }
+    c.text(200, "${s.name}|${s.password}|${s.invite ?? "-"}")
+}
+
+priv fn post_flash(mut c: pressure.Ctx<State>, _s: State) {
+    let _ = c.flash("saved <ok>")
+    c.see_other("/show")
+}
+
+priv fn show_flash(mut c: pressure.Ctx<State>, _s: State) { c.text(200, "[${c.take_flash()}]") }
+
+priv fn bad_redirect(mut c: pressure.Ctx<State>, _s: State) { c.see_other("/x\r\nSet-Cookie: a=b") }
+
+priv fn site() -> pressure.App<State> fails { pressure.BuildError } {
+    let e = pressure.Engine.new(State {})
+    e.secret(pressure.Secret { key: "0123456789abcdef0123456789abcdef" })
+    e.options.secure_cookies = false
+    e.post("/notes", add)
+    e.get("/broken", broken)
+    e.post("/clear", clear)
+    e.post("/signup", signup)
+    e.post("/flash", post_flash)
+    e.get("/show", show_flash)
+    e.get("/bad", bad_redirect)
+    e.build()?
+}
+
+layer pressure.ops_tests.Notes: pressure.Effects {
+    fn perform(op: str, input: str) -> str fails { pressure.EffectError } {
+        if add_note().is(op) {
+            let n: NewNote = add_note().input(input)?
+            if n.text.is_empty() { fail pressure.EffectError { message: "a note needs text" } }
+            return add_note().answer(Note { id: 7, text: n.text.clone() })
+        }
+        if broken_note().is(op) { return "{\"id\":\"seven\"}" }
+        if clear_notes().is(op) {
+            let _ = clear_notes().input(input)?
+            return clear_notes().answer(pressure.Done {})
+        }
+        fail pressure.EffectError { message: "no effect named $op" }
+    }
+}
+
+layer pressure.ops_tests.Site: http.App needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, pressure.Effects } fails { pressure.BuildError } {
+    let app: pressure.App<State> = site()?
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { app.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { app.respond_io(mut req) }
+}
+
+priv fn form(path: str, text: str) -> http.TestReq {
+    http.TestReq.post(path).header("content-type", "application/x-www-form-urlencoded").body_text(text)
+}
+
+test "an Op encodes inputs, decodes answers and passes failures through" {
+    let op = add_note()
+    assert op.is("notes.add") && !op.is("notes.list")
+    let n: NewNote = op.input("{\"text\":\"hi\"}")?
+    assert n.text == "hi"
+    let bad: Result<NewNote, pressure.EffectError> = try op.input("{}")
+    assert bad is .Err(e) && e.message.starts_with("bad input for notes.add")
+    assert op.answer(Note { id: 1, text: "a" }) == "{\"id\":1,\"text\":\"a\"}"
+    assert op.result(.Ok("{\"id\":2,\"text\":\"b\"}")) == .Ok(Note { id: 2, text: "b" })
+    assert op.result(.Err("no such note")) == .Err("no such note")
+    let wrong: Result<Note, str> = op.result(.Ok("[1]"))
+    assert wrong is .Err(m) && m.starts_with("bad answer from notes.add")
+}
+
+test "perform_op runs a typed effect through the Effects layer" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Live, pressure.ops_tests.Notes, pressure.ops_tests.Site } {
+        let ok = http.call_req(form("/notes", "text=buy+milk%21"))
+        assert ok.status == 200 && ok.body_text()? == "{\"id\":7,\"text\":\"buy milk!\"}"
+        let refused = http.call_req(form("/notes", "text="))
+        assert refused.status == 500 && refused.body_text()? == "a note needs text"
+        let broken = http.call_req(http.TestReq.get("/broken"))
+        assert broken.status == 500 && broken.body_text()?.starts_with("bad answer from notes.broken")
+        let done = http.call_req(form("/clear", ""))
+        assert done.status == 303 && done.header("location") == .Some("/")
+    }
+}
+
+test "bind_form decodes fields by name, first value wins, and missing fields are refused" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Live, pressure.ops_tests.Notes, pressure.ops_tests.Site } {
+        let full = http.call_req(form("/signup", "name=Ada+L&password=p%26ss%3Dword&invite=x1&extra=ignored"))
+        assert full.status == 200 && full.body_text()? == "Ada L|p&ss=word|x1"
+        let optional = http.call_req(form("/signup", "password=pw&name=bob&name=eve"))
+        assert optional.status == 200 && optional.body_text()? == "bob|pw|-"
+        let missing = http.call_req(form("/signup", "name=ada"))
+        assert missing.status == 400
+        let quoted = http.call_req(form("/signup", "name=%22%5C%7D&password=%0A"))
+        assert quoted.status == 200 && quoted.body_text()? == "\"\\}|\n|-"
+        let many: str = std.text.join([ "f$i=v" for i in 0..70 ], "&")
+        let too_many = http.call_req(form("/signup", "name=a&password=b&$many"))
+        assert too_many.status == 400 && too_many.body_text()?.contains("at most 64 fields")
+    }
+}
+
+test "flash survives one redirect, and see_other refuses a broken location" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Live, pressure.ops_tests.Notes, pressure.ops_tests.Site } {
+        let post = http.call_req(form("/flash", ""))
+        assert post.status == 303 && post.header("location") == .Some("/show")
+        let set: str = (post.header("set-cookie") ?? "").to_owned()
+        let cookie: str = set[..(set.find(";") ?? set.len())].clone()
+        let shown = http.call_req(http.TestReq.get("/show").header("Cookie", cookie))
+        assert shown.body_text()? == "[saved <ok>]"
+        let set2: str = (shown.header("set-cookie") ?? "").to_owned()
+        let after: str = set2[..(set2.find(";") ?? set2.len())].clone()
+        assert http.call_req(http.TestReq.get("/show").header("Cookie", after)).body_text()? == "[]"
+        let bad = http.call_req(http.TestReq.get("/bad"))
+        assert bad.status == 500 && bad.header("location") is .None
+    }
+}
