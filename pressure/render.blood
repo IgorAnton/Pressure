@@ -1,0 +1,27 @@
+/// HTML pages from templates. Blood's `html` package writes them: `html"..."` escapes each value
+/// for the spot it lands in (text, attribute, URL, CSS, script), turns unsafe URLs into
+/// `about:invalid`, and renders nothing for a malformed template. Templates are plain functions,
+/// checked when the app compiles:
+///
+/// ```blood
+/// fn layout(title: str, body: html.Html) -> html.Html {
+///     html"<!DOCTYPE html><html><head><title>$title</title></head><body>$body</body></html>"
+/// }
+///
+/// fn hello(mut c: pressure.Ctx<State>, _s: State) {
+///     let name: str = c.default_query("name", "world")
+///     c.render(200, layout("Hello", html"<h1>Hello, $name!</h1>"))
+/// }
+/// ```
+namespace pressure
+
+/// Answers `page` as `text/html` with `status`. An empty page is what a template that refused
+/// to render gives, so it answers `500` instead of a blank page; use [[Ctx.html]] to send an
+/// empty body on purpose.
+pub fn Ctx.render<S>(mut c: Ctx<S>, status: u16, page: html.Html) {
+    if page.is_empty() {
+        c.log("render: the page was empty (a template that refused to render?)")
+        return c.text(500, "500 the page failed to render")
+    }
+    c.html(status, page.as_str().to_owned())
+}

@@ -1,0 +1,62 @@
+namespace pressure.render_tests
+
+@derive(Copy)
+pub struct State {}
+
+priv fn layout(title: str, body: html.Html) -> html.Html {
+    html"<!DOCTYPE html><html><head><title>$title</title></head><body>$body</body></html>"
+}
+
+priv fn greet(mut c: pressure.Ctx<State>, _s: State) {
+    let name: str = c.default_query("name", "world")
+    let site: str = c.default_query("site", "/")
+    c.render(201, layout("Hi $name", html"<h1 class=\"$name\">Hello, $name!</h1><a href=\"$site\">home</a>"))
+}
+
+priv fn list(mut c: pressure.Ctx<State>, _s: State) {
+    let items: Vec<html.Html> = [html"<li>$x</li>" for x in ["a<b", "c&d"]]
+    c.render(200, html"<ul>$items</ul>")
+}
+
+/// A hole where a tag name goes: the template writes `x-invalid` there instead.
+priv fn tag_hole(mut c: pressure.Ctx<State>, _s: State) {
+    let tag: str = c.default_query("tag", "b")
+    c.render(200, html"<p><$tag>bold</$tag></p>")
+}
+
+/// An element left open: the template is malformed and renders nothing.
+priv fn broken(mut c: pressure.Ctx<State>, _s: State) {
+    let text: str = c.default_query("text", "x")
+    c.render(200, html"<textarea>$text")
+}
+
+priv fn site() -> pressure.Shard<State> fails { pressure.BuildError } {
+    let e = pressure.Engine.new(State {})
+    e.get("/greet", greet)
+    e.get("/list", list)
+    e.get("/broken", broken)
+    e.get("/tag", tag_hole)
+    pressure.Shard.new(e.build()?)
+}
+
+test "render escapes each value for where it lands" {
+    let s = site()?
+    let ok = s.call(.Get, "/greet?name=ada")
+    assert ok.status == 201 && ok.header("Content-Type") == .Some("text/html; charset=utf-8")
+    assert ok.body == "<!DOCTYPE html><html><head><title>Hi ada</title></head><body><h1 class=\"ada\">Hello, ada!</h1><a href=\"/\">home</a></body></html>"
+    let evil = s.call(.Get, "/greet?name=%3Cscript%3Ex%3C%2Fscript%3E%22&site=javascript%3Aalert(1)")
+    assert evil.status == 201
+    assert !evil.body.contains("<script>") && evil.body.contains("&lt;script&gt;")
+    assert !evil.body.contains("class=\"<") && !evil.body.contains("\"\"")
+    assert evil.body.contains("href=\"about:invalid\"") && !evil.body.contains("javascript:")
+    let items = s.call(.Get, "/list")
+    assert items.body == "<ul><li>a&lt;b</li><li>c&amp;d</li></ul>"
+}
+
+test "a template that refuses to render answers 500, not a blank page" {
+    let s = site()?
+    let r = s.call(.Get, "/broken")
+    assert r.status == 500 && r.body == "500 the page failed to render"
+    let t = s.call(.Get, "/tag?tag=script")
+    assert t.status == 200 && !t.body.contains("<script") && t.body.contains("x-invalid")
+}
