@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% if page.title == site.title %}{{ site.title }}: {{ site.description }}{% else %}{{ page.title }} · {{ site.title }}{% endif %}</title>
+  <meta name="description" content="{{ page.description | default: site.description }}">
+  <link rel="stylesheet" href="{{ '/assets/style.css' | relative_url }}">
+</head>
+<body>
+  <input type="checkbox" id="menu" class="menu-toggle" aria-label="Show the pages">
+  <header class="top">
+    <label for="menu" class="menu-button" aria-hidden="true">☰</label>
+    <a class="brand" href="{{ '/' | relative_url }}">Pressure</a>
+    <a class="repo" href="https://github.com/{{ site.repository }}">GitHub</a>
+  </header>
+  <nav class="side" aria-label="Pages">
+    <a class="brand" href="{{ '/' | relative_url }}">Pressure</a>
+    <p class="tag">Web framework for Blood</p>
+    <ul>
+      {% assign pages = site.pages | where_exp: "p", "p.nav_order" | sort: "nav_order" %}
+      {% for p in pages %}
+      <li><a href="{{ p.url | relative_url }}"{% if p.url == page.url %} aria-current="page"{% endif %}>{% if p.nav_order == 0 %}Overview{% else %}{{ p.title }}{% endif %}</a></li>
+      {% endfor %}
+    </ul>
+    <p class="links"><a href="https://github.com/{{ site.repository }}">GitHub</a> · <a href="https://github.com/{{ site.repository }}/releases">Releases</a> · <a href="https://github.com/IgorAnton/pressure-todo">Example app</a></p>
+  </nav>
+  <main>
+    <article>
+      {{ content }}
+    </article>
+    <footer>
+      {% assign i = nil %}
+      {% for p in pages %}{% if p.url == page.url %}{% assign i = forloop.index0 %}{% endif %}{% endfor %}
+      <div class="pager">
+        {% if i and i > 0 %}{% assign prev = pages[i | minus: 1] %}<a href="{{ prev.url | relative_url }}">← {% if prev.nav_order == 0 %}Overview{% else %}{{ prev.title }}{% endif %}</a>{% else %}<span></span>{% endif %}
+        {% assign n = i | plus: 1 %}{% if i != nil and n < pages.size %}{% assign next = pages[n] %}<a href="{{ next.url | relative_url }}">{{ next.title }} →</a>{% endif %}
+      </div>
+      <p>MIT licensed. These pages are built from the <a href="https://github.com/{{ site.repository }}/blob/main/README.md">README</a>.</p>
+    </footer>
+  </main>
+</body>
+</html>

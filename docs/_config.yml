@@ -1,0 +1,15 @@
+title: Pressure
+description: A fast, memory-efficient web framework for Blood.
+repository: IgorAnton/Pressure
+markdown: kramdown
+kramdown:
+  input: GFM
+  hard_wrap: false
+  syntax_highlighter_opts:
+    disable: true
+exclude: [README.md]
+defaults:
+  - scope:
+      path: ""
+    values:
+      layout: default

@@ -8,3 +8,7 @@
 *.pdb
 .blood/
 examples/site/notes.txt
+
+# Pages the docs workflow makes from the README.
+/docs/*.md
+!/docs/README.md

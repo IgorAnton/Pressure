@@ -5,6 +5,8 @@
 A fast, memory-efficient web framework for [Blood](https://blood-lang.org): routes, groups,
 middleware and a reactor-based runtime.
 
+Documentation: **[igoranton.github.io/Pressure](https://igoranton.github.io/Pressure/)**
+
 ```blood
 namespace app
 
@@ -28,7 +30,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 }
 ```
 
-> Pressure is v0.1 on a pre-alpha language: Blood itself has no backward compatibility before
+> Pressure is pre-1.0, on a pre-alpha language: Blood itself has no backward compatibility before
 > 1.0, and its TLS/crypto is unaudited. Don't put it in front of untrusted traffic yet.
 
 ## Install

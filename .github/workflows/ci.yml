@@ -64,6 +64,9 @@ jobs:
           for k in "websocket frames" "websocket fragments" "forwarded events" "internal requests" "internal request injection" "forwarded addresses" "rate limits" "cookies" "session data" "forms" "throttle"; do
             blood test pressure -k "fuzz $k" --fuzz 20s --engine vm
           done
+      - name: Docs pages build from the README
+        if: runner.os == 'Linux'
+        run: python3 .github/scripts/docs.py "$RUNNER_TEMP/site"
       - name: Lint
         run: |
           blood lint | tee lint.txt
