@@ -6,7 +6,7 @@ links between sections are pointed at the page each one landed on. The getting-s
 page also shows examples/hello/main.blood as it is, which CI builds and tests. Run from the
 repository root: python3 .github/scripts/docs.py [out-dir] (default docs).
 """
-import os, re, sys
+import json, os, re, sys
 
 REPO = "https://github.com/IgorAnton/Pressure"
 
@@ -54,7 +54,8 @@ def demote(body):
 
 
 def front(title, description, nav_order):
-    return f"---\ntitle: {title}\ndescription: {description}\nnav_order: {nav_order}\n---\n\n"
+    # Quoted, so a colon in a description can't break the YAML (JSON strings are valid YAML).
+    return f"---\ntitle: {json.dumps(title)}\ndescription: {json.dumps(description)}\nnav_order: {nav_order}\n---\n\n"
 
 
 def main():
