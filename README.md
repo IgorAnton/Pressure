@@ -601,8 +601,9 @@ were added, every target ran clean: 2 minutes each under `--fuzz` (about 104,000
   dies this way.
 - Rate limits per WebSocket message, and limits shared across processes.
 - Multi-core serving on Windows, which has no `SO_REUSEPORT` load balancing.
-- While WebSockets or streams are open (or, with `serve_processes`, while a process has
-  subscribers), the serve loop wakes every 5 ms to poll them.
+- A streamed body that waits (`c.stream` returning `.Wait`) is asked again every 5 ms,
+  and so is a WebSocket whose send buffer is full. Idle WebSockets, SSE streams and
+  events from other processes cost nothing: the serve loop sleeps until a socket is ready.
 
 ## License
 

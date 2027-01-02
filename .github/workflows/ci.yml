@@ -114,6 +114,8 @@ jobs:
           for i in $(seq 1 50); do curl -fs http://127.0.0.1:8080/ >/dev/null && break; sleep 0.1; done
           echo "server processes: $(pgrep -f 'chat$' | wc -l)"
           python3 ../../.github/scripts/ws_clients.py
+          # Idle sockets cost no spinning, and answers don't wait for a timer.
+          python3 ../../.github/scripts/ws_idle.py
           # Another site's page may not open a socket here.
           ws="-H Upgrade:websocket -H Connection:Upgrade -H Sec-WebSocket-Version:13 -H Sec-WebSocket-Key:dGhlIHNhbXBsZSBub25jZQ=="
           test "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 $ws -H 'Origin: https://evil.test' http://127.0.0.1:8080/ws/lobby)" = "403"

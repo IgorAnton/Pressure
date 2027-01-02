@@ -269,6 +269,12 @@ pub struct WsSockets {
     priv live: u64 = 0,
     priv next_id: u64 = 1,
     priv stale: u64 = 0,
+    /// Open sockets waiting for their send buffer to drain.
+    priv writers: u64 = 0,
+    /// Dropped sockets, closed by [[WsSockets.release]] once the reactor stops watching them.
+    priv doomed: Vec<i32> = [],
+    /// Other descriptors the reactor watches for this loop, unwatched by [[WsSockets.close_all]].
+    priv extra: Vec<i32> = [],
 }
 
 /// Opens the socket loop's poller.
@@ -279,8 +285,46 @@ pub fn WsSockets.open() -> WsSockets needs { std.sys.Poll } fails { std.sys.IoEr
 /// How many WebSockets are open.
 pub fn WsSockets.count(w: WsSockets) -> u64 { w.live }
 
-/// Adopts the sockets [[WsWrap]] handed over since the last turn.
-pub fn WsSockets.adopt(mut w: WsSockets, router: http.Router) needs { WsInbox, http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock} {
+/// How many open sockets wait to write. The reactor only wakes when a socket is readable, so
+/// the serve loop keeps checking while any of them waits.
+pub fn WsSockets.writers(w: WsSockets) -> u64 { w.writers }
+
+/// Watches raw socket `fd` from `reactor`, so data arriving on it ends the reactor's wait.
+priv fn watch_raw(mut reactor: http.Reactor, fd: i32) -> bool needs { std.sys.Poll } {
+    let f: std.os.Fd = std.os.from_raw(fd)
+    let ok: bool = try { reactor.watch_signal_fd(f.borrow())? } is .Ok(_)
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn unwatch_raw(mut reactor: http.Reactor, fd: i32) needs { std.sys.Poll } {
+    let f: std.os.Fd = std.os.from_raw(fd)
+    reactor.unwatch_signal_fd(f.borrow())
+    let _ = std.os.into_raw(move f)
+}
+
+/// Has `reactor` wake when raw descriptor `fd` (owned elsewhere, such as the peer socket) is
+/// readable, until [[WsSockets.close_all]]. `false` if it can't watch it.
+pub fn WsSockets.watch(mut w: WsSockets, mut reactor: http.Reactor, fd: i32) -> bool needs { std.sys.Poll } {
+    if !watch_raw(mut reactor, fd) { return false }
+    w.extra.push(fd)
+    true
+}
+
+/// Stops the reactor watching the sockets dropped since the last call, then closes them: a
+/// socket closed first could leave a stale watch for a number a new connection reuses.
+pub fn WsSockets.release(mut w: WsSockets, mut reactor: http.Reactor) needs { std.sys.Net, std.sys.Poll } {
+    if w.doomed.is_empty() { return }
+    for fd in w.doomed {
+        unwatch_raw(mut reactor, fd)
+        close_raw(fd)
+    }
+    w.doomed.clear()
+}
+
+/// Adopts the sockets [[WsWrap]] handed over since the last turn, and has `reactor` wake when
+/// one of them has data.
+pub fn WsSockets.adopt(mut w: WsSockets, router: http.Router, mut reactor: http.Reactor) needs { WsInbox, http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock} {
     for a in WsInbox.take() {
         let slot: u64 = if w.free.is_empty() { w.conns.len() } else { w.free.pop() ?? w.conns.len() }
         let c: WsConn = WsConn {
@@ -295,7 +339,8 @@ pub fn WsSockets.adopt(mut w: WsSockets, router: http.Router) needs { WsInbox, h
         c.rx.push_bytes(a.buffered)
         if slot == w.conns.len() { w.conns.push(move c) } else { w.conns[slot] = move c }
         let ok: bool = try { std.sys.Poll.register(mut w.poller, a.fd, std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))? } is .Ok(_)
-        if !ok {
+        if !ok || !watch_raw(mut reactor, a.fd) {
+            if ok { std.sys.Poll.deregister(mut w.poller, a.fd) ?? () }
             close_raw(a.fd)
             w.conns[slot].open = false
             w.free.push(slot)
@@ -338,13 +383,16 @@ pub fn WsSockets.deliver(mut w: WsSockets) needs { http.SseHub, std.sys.Net, std
 }
 
 /// Closes every WebSocket with `1001` (going away), for shutdown.
-pub fn WsSockets.close_all(mut w: WsSockets) needs { http.SseHub, std.sys.Net, std.sys.Poll } {
+pub fn WsSockets.close_all(mut w: WsSockets, mut reactor: http.Reactor) needs { http.SseHub, std.sys.Net, std.sys.Poll } {
     for i in 0..w.conns.len() {
         if !w.conns[i].open { continue }
         let frame: std.bytes.Bytes = close_frame(1001u16)
         let _ = sock_send(w.conns[i].fd, frame, 0)
         w.drop_conn(i)
     }
+    w.release(mut reactor)
+    for fd in w.extra { unwatch_raw(mut reactor, fd) }
+    w.extra.clear()
     std.sys.Poll.close(mut w.poller) ?? ()
 }
 
@@ -463,6 +511,7 @@ priv fn WsSockets.flush(mut w: WsSockets, slot: u64) needs { std.sys.Net, std.sy
             w.conns[slot].tx_at = 0
             if w.conns[slot].writing {
                 w.conns[slot].writing = false
+                w.writers -= 1
                 let rearmed: Result<(), std.sys.IoError> = try std.sys.Poll.modify(mut w.poller, w.conns[slot].fd, std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))
                 if rearmed is .Err(_) { return w.drop_conn(slot) }
             }
@@ -474,6 +523,7 @@ priv fn WsSockets.flush(mut w: WsSockets, slot: u64) needs { std.sys.Net, std.sy
             .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
                 if !w.conns[slot].writing {
                     w.conns[slot].writing = true
+                    w.writers += 1
                     let both: std.sys.Interest = std.sys.Interest.of(.Readable).with(.Writable)
                     let armed: Result<(), std.sys.IoError> = try std.sys.Poll.modify(mut w.poller, w.conns[slot].fd, std.sys.Token { raw: slot }, both)
                     if armed is .Err(_) { return w.drop_conn(slot) }
@@ -485,7 +535,7 @@ priv fn WsSockets.flush(mut w: WsSockets, slot: u64) needs { std.sys.Net, std.sy
     }
 }
 
-priv fn WsSockets.finish_close(mut w: WsSockets, slot: u64) needs { std.sys.Net, std.sys.Poll, http.SseHub } {
+priv fn WsSockets.finish_close(mut w: WsSockets, slot: u64) needs { std.sys.Poll, http.SseHub } {
     if w.conns[slot].open && w.conns[slot].tx_at >= w.conns[slot].tx.len() { w.drop_conn(slot) }
 }
 
@@ -495,14 +545,19 @@ priv fn WsSockets.fail(mut w: WsSockets, slot: u64, code: u16) needs { std.sys.N
     w.finish_close(slot)
 }
 
-priv fn WsSockets.drop_conn(mut w: WsSockets, slot: u64) needs { std.sys.Net, std.sys.Poll, http.SseHub } {
+priv fn WsSockets.drop_conn(mut w: WsSockets, slot: u64) needs { std.sys.Poll, http.SseHub } {
     if !w.conns[slot].open { return }
     w.conns[slot].open = false
+    if w.conns[slot].writing {
+        w.conns[slot].writing = false
+        w.writers -= 1
+    }
     let fd: i32 = w.conns[slot].fd
-    // Closing the descriptor below also removes it from the queue, so a failure here is only counted.
+    // Closing the descriptor also removes it from the queue, so a failure here is only counted.
     let dereg: Result<(), std.sys.IoError> = try std.sys.Poll.deregister(mut w.poller, fd)
     if dereg is .Err(_) { w.stale += 1 }
-    close_raw(fd)
+    // Closed by `release`, after the reactor stops watching it.
+    w.doomed.push(fd)
     http.SseHub.unsubscribe_all(w.conns[slot].conn)
     let _ = w.by_conn.remove(w.conns[slot].conn.raw())
     w.conns[slot].rx = std.bytes.Bytes.new()

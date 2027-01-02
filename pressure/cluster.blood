@@ -44,6 +44,8 @@ pub shareable service Peers {
     fn relaying(on: bool);
     /// Whether [[Peers.relaying]] is on.
     fn is_relaying() -> bool;
+    /// The raw descriptor events arrive on, or `-1`: the serve loop wakes when it is readable.
+    fn socket() -> i32;
 }
 
 /// No other processes: what [[serve_stream]] runs with.
@@ -55,6 +57,7 @@ pub layer pressure.Peers.None: Peers {
     fn listening() -> bool { false }
     fn relaying(_on: bool) {}
     fn is_relaying() -> bool { false }
+    fn socket() -> i32 { -1 }
 }
 
 priv struct UdpPeers {
@@ -171,6 +174,14 @@ pub layer pressure.Peers.Udp: Peers needs { std.sys.Net } {
     }
     fn is_relaying() -> bool {
         std.sync.Mutex.with<UdpPeers, bool>(st, |mut s: UdpPeers| -> bool { s.relaying })
+    }
+    fn socket() -> i32 {
+        std.sync.Mutex.with<UdpPeers, i32>(st, |mut s: UdpPeers| -> i32 {
+            match s.sock {
+                .Some(fd) => fd.borrow().raw_fd(),
+                .None => -1,
+            }
+        })
     }
 }
 
