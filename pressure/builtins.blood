@@ -1,0 +1,301 @@
+/// Built-in middleware with settings: CORS, security headers and request ids. Add one with
+/// [[Engine.cors]], [[Engine.security_headers]] or [[Engine.request_ids]] (or the same on a
+/// [[Group]]). Their settings are checked and compiled when the app is built, so a request
+/// only compares strings and copies ready-made header lines.
+///
+/// They run before the route's own middleware chain: global ones first, then each group's, in
+/// the order they were added. Your own middleware can keep its settings in the app state.
+namespace pressure
+
+/// The most built-ins one route may have: global and group ones together.
+pub const MAX_BUILTINS: u64 = 8
+
+/// CORS settings for [[Engine.cors]]: which other sites' pages may call this app from a browser.
+pub struct Cors {
+    /// Origins allowed to read responses, like `https://app.example`, compared without regard
+    /// to case. Empty allows every origin, without credentials. An origin listed here is also
+    /// trusted by the cross-origin check ([[Options.trusted_origins]]).
+    pub origins: Vec<str> = [],
+    /// Methods a preflight request may ask for.
+    pub methods: Vec<str> = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+    /// Request headers a preflight request may ask for. Empty allows the headers it asks for.
+    pub headers: Vec<str> = ["Content-Type", "Authorization"],
+    /// Response headers the calling page may read, beyond the basic ones.
+    pub expose: Vec<str> = [],
+    /// Let pages send cookies and read the answers. Needs `origins`.
+    pub credentials: bool = false,
+    /// How long browsers may cache a preflight answer, in seconds.
+    pub max_age_s: u64 = 600,
+}
+
+/// Response headers for [[Engine.security_headers]]. A header set to `""` (or `0`) is left out.
+pub struct SecurityHeaders {
+    /// `X-Content-Type-Options: nosniff`: browsers don't guess content types.
+    pub nosniff: bool = true,
+    /// `X-Frame-Options`: `DENY` stops other sites framing the pages.
+    pub frame_options: str = "DENY",
+    /// `Referrer-Policy`.
+    pub referrer_policy: str = "strict-origin-when-cross-origin",
+    /// `Cross-Origin-Opener-Policy`.
+    pub opener_policy: str = "same-origin",
+    /// `Content-Security-Policy`, such as `default-src 'self'`.
+    pub content_security_policy: str = "",
+    /// `Permissions-Policy`, such as `camera=(), microphone=()`.
+    pub permissions_policy: str = "",
+    /// `Strict-Transport-Security` max age in seconds: only set it when the site is served over
+    /// HTTPS, as browsers then refuse plain HTTP for that long.
+    pub hsts_max_age_s: u64 = 0,
+    /// Whether HSTS covers subdomains too.
+    pub hsts_subdomains: bool = true,
+    /// Whether HSTS asks to be preloaded into browsers.
+    pub hsts_preload: bool = false,
+}
+
+/// Request-id settings for [[Engine.request_ids]]: an incoming id is echoed on the response and
+/// stored under the key `request_id` for handlers and logs.
+pub struct RequestIds {
+    /// The header the id travels in, both ways.
+    pub header: str = "X-Request-Id",
+    /// Longer ids are ignored.
+    pub max_len: u64 = 128,
+}
+
+/// A built-in compiled for an [[App]].
+pub enum Builtin {
+    Cors(CompiledCors),
+    Headers(str),
+    RequestIds(RequestIds),
+}
+
+/// [[Cors]] with its header lines ready.
+pub struct CompiledCors {
+    priv origins: Vec<str>,
+    priv credentials: bool,
+    /// Lines every allowed answer gets, after the origin.
+    priv simple: str,
+    /// Lines a preflight answer gets, after the origin.
+    priv preflight: str,
+    priv allow_any_headers: bool,
+}
+
+priv fn line(mut out: str, name: str, value: str) {
+    out.push(name)
+    out.push(": ")
+    out.push(value)
+    out.push("\r\n")
+}
+
+priv fn check_value(name: str, value: str) fails { BuildError } {
+    if !valid_header(name, value) { fail BuildError.Middleware("$name: the value is not a valid header value") }
+}
+
+priv fn comma_list(items: [str]) -> str {
+    let out: str = ""
+    for i in 0..items.len() {
+        if i > 0 { out.push(", ") }
+        out.push(items[i])
+    }
+    out
+}
+
+/// Checks `cfg` and compiles it.
+pub fn compile_cors(cfg: Cors) -> Builtin fails { BuildError } {
+    if cfg.credentials && cfg.origins.is_empty() {
+        fail BuildError.Middleware("CORS: credentials need a list of origins")
+    }
+    for o in cfg.origins {
+        if o == "*" || o.is_empty() || o.ends_with("/") || !(o.starts_with("https://") || o.starts_with("http://")) {
+            fail BuildError.Middleware("CORS: '$o' is not an origin like https://app.example")
+        }
+        check_value("Access-Control-Allow-Origin", o)?
+    }
+    let simple: str = ""
+    if !cfg.origins.is_empty() { line(mut simple, "Vary", "Origin") }
+    if cfg.credentials { line(mut simple, "Access-Control-Allow-Credentials", "true") }
+    let preflight: str = simple.clone()
+    if !cfg.expose.is_empty() {
+        let v: str = comma_list(cfg.expose)
+        check_value("Access-Control-Expose-Headers", v)?
+        line(mut simple, "Access-Control-Expose-Headers", v)
+    }
+    let methods: str = comma_list(cfg.methods)
+    check_value("Access-Control-Allow-Methods", methods)?
+    if !methods.is_empty() { line(mut preflight, "Access-Control-Allow-Methods", methods) }
+    if !cfg.headers.is_empty() {
+        let v: str = comma_list(cfg.headers)
+        check_value("Access-Control-Allow-Headers", v)?
+        line(mut preflight, "Access-Control-Allow-Headers", v)
+    }
+    if cfg.max_age_s > 0 { line(mut preflight, "Access-Control-Max-Age", "${cfg.max_age_s}") }
+    .Cors(CompiledCors {
+        origins: cfg.origins.clone(),
+        credentials: cfg.credentials,
+        simple,
+        preflight,
+        allow_any_headers: cfg.headers.is_empty(),
+    })
+}
+
+/// Checks `cfg` and compiles it into header lines.
+pub fn compile_security_headers(cfg: SecurityHeaders) -> Builtin fails { BuildError } {
+    let out: str = ""
+    if cfg.nosniff { line(mut out, "X-Content-Type-Options", "nosniff") }
+    let pairs: [(str, str); 4] = [
+        ("X-Frame-Options", cfg.frame_options.clone()),
+        ("Referrer-Policy", cfg.referrer_policy.clone()),
+        ("Cross-Origin-Opener-Policy", cfg.opener_policy.clone()),
+        ("Content-Security-Policy", cfg.content_security_policy.clone()),
+    ]
+    for p in pairs {
+        if p.1.is_empty() { continue }
+        check_value(p.0, p.1)?
+        line(mut out, p.0, p.1)
+    }
+    if !cfg.permissions_policy.is_empty() {
+        check_value("Permissions-Policy", cfg.permissions_policy)?
+        line(mut out, "Permissions-Policy", cfg.permissions_policy)
+    }
+    if cfg.hsts_max_age_s > 0 {
+        let v: str = "max-age=${cfg.hsts_max_age_s}"
+        if cfg.hsts_subdomains { v.push("; includeSubDomains") }
+        if cfg.hsts_preload { v.push("; preload") }
+        line(mut out, "Strict-Transport-Security", v)
+    }
+    .Headers(out)
+}
+
+/// Checks `cfg`.
+pub fn compile_request_ids(cfg: RequestIds) -> Builtin fails { BuildError } {
+    if !valid_header(cfg.header, "x") || reserved_header(cfg.header) {
+        fail BuildError.Middleware("request ids: '${cfg.header}' is not a header name Pressure may set")
+    }
+    if cfg.max_len == 0 { fail BuildError.Middleware("request ids: max_len is 0") }
+    .RequestIds(RequestIds { header: cfg.header.clone(), max_len: cfg.max_len })
+}
+
+/// Adds CORS to every request, matched or not, so preflight requests are answered too.
+pub fn Engine.cors<S>(mut e: Engine<S>, cfg: Cors) { e.pending.push(.Cors(cfg.clone())) }
+/// Adds [[SecurityHeaders]] to every response the app's routes give.
+pub fn Engine.security_headers<S>(mut e: Engine<S>, cfg: SecurityHeaders) { e.pending.push(.Headers(cfg.clone())) }
+/// Echoes request ids ([[RequestIds]]) on every request.
+pub fn Engine.request_ids<S>(mut e: Engine<S>, cfg: RequestIds) { e.pending.push(.RequestIds(cfg.clone())) }
+/// Adds CORS to the routes registered in this group after this call.
+pub fn Group.cors<S>(mut g: Group<S>, cfg: Cors) { g.pending.push(.Cors(cfg.clone())) }
+/// Adds [[SecurityHeaders]] to the routes registered in this group after this call.
+pub fn Group.security_headers<S>(mut g: Group<S>, cfg: SecurityHeaders) { g.pending.push(.Headers(cfg.clone())) }
+/// Echoes request ids ([[RequestIds]]) on the routes registered in this group after this call.
+pub fn Group.request_ids<S>(mut g: Group<S>, cfg: RequestIds) { g.pending.push(.RequestIds(cfg.clone())) }
+
+/// A built-in's settings as given, before the app is built.
+pub enum PendingBuiltin {
+    Cors(Cors),
+    Headers(SecurityHeaders),
+    RequestIds(RequestIds),
+}
+
+priv fn compile_builtin(p: PendingBuiltin) -> Builtin fails { BuildError } {
+    match p {
+        .Cors(cfg) => compile_cors(cfg)?,
+        .Headers(cfg) => compile_security_headers(cfg)?,
+        .RequestIds(cfg) => compile_request_ids(cfg)?,
+    }
+}
+
+/// The built-ins one chain runs: indices into [[App]]'s compiled list.
+@derive(Copy)
+pub struct BuiltinIds {
+    pub ids: [u16; 8] = [0u16; 8],
+    pub len: u8 = 0u8,
+}
+
+/// Compiles `local` into `out` and returns `base` followed by their indices.
+priv fn compile_builtins(base: BuiltinIds, local: [PendingBuiltin], path: str, mut out: Vec<Builtin>) -> BuiltinIds fails { BuildError } {
+    let total: u64 = base.len.to_u64() + local.len()
+    if total > MAX_BUILTINS { fail BuildError.Middleware("'$path' has $total built-in middleware; the most is $MAX_BUILTINS") }
+    let r: BuiltinIds = base
+    for p in local {
+        r.ids[r.len.to_u64()] = out.len().to_u16()
+        out.push(compile_builtin(p)?)
+        r.len += 1u8
+    }
+    r
+}
+
+/// The origins [[Cors]] settings list, which the cross-origin check then trusts too.
+priv fn cors_origins(list: [PendingBuiltin], mut out: Vec<str>) {
+    for p in list {
+        if p is .Cors(cfg) {
+            for o in cfg.origins {
+                if !out.contains(o) { out.push(o.clone()) }
+            }
+        }
+    }
+}
+
+priv fn origin_listed(list: [str], origin: str) -> bool {
+    for o in list {
+        if std.text.eq_ignore_ascii_case(o, origin) { return true }
+    }
+    false
+}
+
+/// Runs `cors` on `c`: adds the headers an allowed origin gets, and answers a preflight
+/// request (`204`, or `403` for an origin that isn't allowed) without running the chain.
+priv fn run_cors<S>(mut c: Ctx<S>, cors: CompiledCors) {
+    let origin: str = c.req.header("Origin") ?? ""
+    let preflight: bool = c.req.method() is .Options && c.req.header("Access-Control-Request-Method") is .Some(_)
+    let allowed: bool = !origin.is_empty() && (cors.origins.is_empty() || origin_listed(cors.origins, origin))
+    if !allowed {
+        // Caches must still keep answers for different origins apart.
+        if !cors.origins.is_empty() { c.headers.push("Vary: Origin\r\n") }
+        if preflight { c.abort_with_status(403u16) }
+        return
+    }
+    if cors.origins.is_empty() {
+        c.headers.push("Access-Control-Allow-Origin: *\r\n")
+    } else {
+        // `origin` passed the list, which holds only valid header values.
+        line(mut c.headers, "Access-Control-Allow-Origin", origin)
+    }
+    if !preflight {
+        c.headers.push(cors.simple)
+        return
+    }
+    c.headers.push(cors.preflight)
+    if cors.allow_any_headers {
+        if c.req.header("Access-Control-Request-Headers") is .Some(asked) {
+            let _ = c.header_set("Access-Control-Allow-Headers", asked)
+        }
+    }
+    c.no_content()
+    c.abort()
+}
+
+priv fn id_byte(b: u8) -> bool {
+    (b >= 0x61u8 && b <= 0x7au8) || (b >= 0x41u8 && b <= 0x5au8) || (b >= 0x30u8 && b <= 0x39u8) || b == 0x2du8 || b == 0x5fu8 || b == 0x2eu8 || b == 0x3au8
+}
+
+priv fn run_request_ids<S>(mut c: Ctx<S>, cfg: RequestIds) {
+    let id: str = c.req.header(cfg.header) ?? return
+    if id.is_empty() || id.len() > cfg.max_len { return }
+    // Only plain characters, so the id is safe in logs and headers.
+    for b in std.bytes.of_str(id) {
+        if !id_byte(b) { return }
+    }
+    line(mut c.headers, cfg.header, id)
+    c.set("request_id", id)
+}
+
+/// Runs the built-ins the request's chain has, in order, until one aborts.
+pub fn App.run_builtins<S>(app: App<S>, mut c: Ctx<S>) {
+    for i in 0..c.pre.len.to_u64() {
+        if c.aborted { return }
+        let at: u64 = c.pre.ids[i].to_u64()
+        if at >= app.builtins.len() { continue }
+        match app.builtins[at] {
+            .Cors(cors) => run_cors<S>(mut c, cors),
+            .Headers(lines) => c.headers.push(lines),
+            .RequestIds(cfg) => run_request_ids<S>(mut c, cfg),
+        }
+    }
+}

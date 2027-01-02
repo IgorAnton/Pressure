@@ -18,6 +18,7 @@ pub struct Ctx<S> {
     pub req: http.Request,
     priv chain: [fn(mut Ctx<S>, S); 16],
     priv chain_len: u8 = 0u8,
+    priv pre: BuiltinIds = BuiltinIds {},
     priv index: u8 = 0u8,
     priv aborted: bool = false,
     priv status: u16 = 200u16,
@@ -105,13 +106,14 @@ pub struct Outcome {
 
 /// Builds the context for `req` that will run `chain[0..len]`. Takes the pooled buffers in
 /// `bufs` (cleared); [[Ctx.finish]] gives them back.
-pub fn Ctx.open<S>(move req: http.Request, chain: [fn(mut Ctx<S>, S); 16], len: u8, full_path: str, move bufs: Buffers) -> Ctx<S> {
+pub fn Ctx.open<S>(move req: http.Request, chain: [fn(mut Ctx<S>, S); 16], len: u8, full_path: str, move bufs: Buffers, pre: BuiltinIds = BuiltinIds {}) -> Ctx<S> {
     let Buffers { body, headers, content_type, full_path: fp, keys, errors, logs } = move bufs
     fp.push(full_path)
     Ctx<S> {
         req,
         chain,
         chain_len: len,
+        pre,
         pending_then: { c2, s2, _r => noop_then<S>(mut c2, s2) },
         body,
         headers,
@@ -316,14 +318,16 @@ pub fn Ctx.time_ms<S>(c: Ctx<S>) -> u64 {
     c.now_ms
 }
 
-/// Copies what the app's options and keys mean for one request into `c`: servers call this
-/// for every request, with the time it arrived.
+/// Copies what the app's options and keys mean for one request into `c`, and runs the
+/// built-in middleware ([[Engine.cors]] and the like): servers call this for every request,
+/// with the time it arrived, before starting the chain.
 pub fn App.prepare<S>(app: App<S>, mut c: Ctx<S>, now_ms: u64) {
     c.proxies = app.options.trusted_proxies
     if app.keyring is .Some(_) { c.keyring = app.keyring.clone() }
     c.now_ms = now_ms
     c.secure_cookies = app.options.secure_cookies
     c.session_max_age_s = app.options.session_max_age_s
+    app.run_builtins(mut c)
 }
 
 /// The raw request body.

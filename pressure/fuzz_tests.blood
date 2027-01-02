@@ -280,13 +280,17 @@ priv fn fuzz_app() -> App<FuzzState> needs { std.sys.Fs } fails { BuildError, St
     e.use(secure_headers<FuzzState>())
     e.use(cors_any<FuzzState>())
     e.use(request_id<FuzzState>())
+    e.security_headers(SecurityHeaders { content_security_policy: "default-src 'self'", hsts_max_age_s: 60 })
+    e.request_ids(RequestIds { header: "X-Trace-Id", max_len: 12 })
     e.get("/users/:id", f_user)
     e.get("/files/*path", f_file)
     e.post("/json", f_json)
     e.post("/form", f_form)
     e.get("/who", f_who)
     let g = e.group("/api/v1")
+    g.cors(Cors { origins: ["http://fuzz.example"], credentials: true, headers: [] })
     g.put("/echo/:x", f_echo)
+    g.get("/echo/:x", f_user)
     e.mount(move g)
     e.static_dir("/static", "public")?
     e.build()?
@@ -297,7 +301,7 @@ priv fn fuzz_app() -> App<FuzzState> needs { std.sys.Fs } fails { BuildError, St
 priv fn random_request(mut t: std.Tape) -> std.bytes.Bytes {
     let methods: [str; 8] = ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "GET"]
     let pieces: [str; 16] = ["users", "files", "json", "form", "who", "api", "v1", "echo", "static", "..", ".", "%2e%2e", "a.txt", "%zz", "", "secret.txt"]
-    let routes: [str; 8] = ["GET /users/", "GET /files/", "POST /json", "POST /form", "GET /who", "PUT /api/v1/echo/", "GET /static/", "OPTIONS /json"]
+    let routes: [str; 8] = ["GET /users/", "GET /files/", "POST /json", "POST /form", "GET /who", "PUT /api/v1/echo/", "GET /static/", "OPTIONS /api/v1/echo/"]
     let method: str = methods[t.pick(8)].clone()
     let path: str = ""
     if t.bool() {
@@ -338,7 +342,9 @@ priv fn random_request(mut t: std.Tape) -> std.bytes.Bytes {
     if t.bool() { rx.push_str("Cookie: s=${url_safe(t.ascii(8))}; ${url_safe(t.ascii(6))}\r\n") }
     if t.bool() { rx.push_str("Authorization: Bearer ${url_safe(t.ascii(10))}\r\n") }
     if t.bool() { rx.push_str("X-Forwarded-For: ${url_safe(t.ascii(15))}\r\n") }
-    if t.bool() { rx.push_str("Origin: http://${url_safe(t.ascii(8))}\r\n") }
+    if t.bool() { rx.push_str("Origin: http://${url_safe(t.ascii(8))}\r\n") } else if t.bool() { rx.push_str("Origin: http://fuzz.example\r\n") }
+    if t.bool() { rx.push_str("Access-Control-Request-Method: PUT\r\nAccess-Control-Request-Headers: ${url_safe(t.ascii(10))}\r\n") }
+    if t.bool() { rx.push_str("X-Trace-Id: ${url_safe(t.ascii(t.pick(16)))}\r\n") }
     let types: [str; 4] = ["application/json", "application/x-www-form-urlencoded", "text/plain", ""]
     let kind: u64 = if path.starts_with("/json") && t.bool() { 0 } else { t.pick(4) }
     rx.push_str("Content-Type: ${types[kind]}\r\n")
@@ -365,6 +371,27 @@ priv fn fuzz_shard() -> Shard<FuzzState> needs { std.sys.Fs } fails { BuildError
 }
 
 /// One trial of "random requests": a well-formed answer, and never the secret file.
+/// The built-ins' promises: CORS only ever allows `*` (from `cors_any`) or the listed origin,
+/// and a trace id echoed back is short and plain.
+priv fn builtin_headers_ok(out: str) -> bool {
+    let head_end: u64 = out.find("\r\n\r\n") ?? out.len()
+    let head: str = out[..head_end].clone()
+    for line in head.split("\r\n") {
+        if line.starts_with("Access-Control-Allow-Origin: ") {
+            let v: str = line[29..].clone()
+            if v != "*" && v != "http://fuzz.example" { return false }
+        }
+        if line.starts_with("X-Trace-Id: ") {
+            let v: str = line[12..].clone()
+            if v.is_empty() || v.len() > 12 { return false }
+            for b in std.bytes.of_str(v) {
+                if b <= 0x20u8 || b == 0x7fu8 { return false }
+            }
+        }
+    }
+    true
+}
+
 priv fn request_trial(mut t: std.Tape, mut shard: Shard<FuzzState>, mut rt: verify.ReachTracker) -> bool {
     let rx: std.bytes.Bytes = random_request(mut t)
     let scan: u64 = 0
@@ -379,7 +406,10 @@ priv fn request_trial(mut t: std.Tape, mut shard: Shard<FuzzState>, mut rt: veri
             rt.sometimes("a 400", out.starts_with("HTTP/1.1 400"))
             rt.sometimes("a 404", out.starts_with("HTTP/1.1 404"))
             rt.sometimes("a static file", out.ends_with("hello"))
-            out.starts_with("HTTP/1.1 ") && out.contains("\r\n\r\n") && !out.contains("TOP-SECRET")
+            rt.sometimes("a preflight", out.starts_with("HTTP/1.1 204") && out.contains("Access-Control-Allow-Methods: "))
+            rt.sometimes("an allowed origin", out.contains("Access-Control-Allow-Origin: http://fuzz.example\r\n"))
+            rt.sometimes("a trace id", out.contains("X-Trace-Id: "))
+            out.starts_with("HTTP/1.1 ") && out.contains("\r\n\r\n") && !out.contains("TOP-SECRET") && builtin_headers_ok(out)
         },
         // The parser refused it: nothing of Pressure's ran.
         _ => true,
@@ -390,7 +420,7 @@ test "random requests always get a well-formed answer and never a file outside p
     provide { std.sys.MemFs } {
         let shard: Shard<FuzzState> = fuzz_shard()?
         let rt: verify.ReachTracker = verify.ReachTracker.new()
-        for name in ["served", "a 200", "a 201", "a 400", "a 404", "a static file"] { rt.expect(.Sometimes, name) }
+        for name in ["served", "a 200", "a 201", "a 400", "a 404", "a static file", "a preflight", "an allowed origin", "a trace id"] { rt.expect(.Sometimes, name) }
         verify.property(seed: 7230, trials: 3000) { mut t => request_trial(mut t, mut shard, mut rt) }
         rt.assert_all()
     }

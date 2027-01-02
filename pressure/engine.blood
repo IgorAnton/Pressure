@@ -11,6 +11,8 @@ pub struct RouteDef<S> {
     pub any: bool = false,
     pub path: str,
     pub handlers: Vec<fn(mut Ctx<S>, S)>,
+    /// Built-in middleware the route's group added ([[Group.cors]] and the like).
+    pub pre: Vec<PendingBuiltin> = [],
     /// What the route is: [[KIND_PLAIN]], [[KIND_SSE]], [[KIND_WS]], [[KIND_WS_MESSAGE]],
     /// [[KIND_STREAM]] or [[KIND_STREAM_STEP]].
     pub kind: u8 = 0u8,
@@ -21,6 +23,7 @@ pub struct RouteDef<S> {
 pub struct Group<S> {
     pub prefix: str,
     priv middleware: Vec<fn(mut Ctx<S>, S)>,
+    priv pending: Vec<PendingBuiltin> = [],
     priv routes: Vec<RouteDef<S>>,
     priv children: Vec<Group<S>>,
 }
@@ -63,6 +66,7 @@ pub struct Engine<S> {
     pub options: Options = Options {},
     priv root: Group<S>,
     priv global: Vec<fn(mut Ctx<S>, S)>,
+    priv pending: Vec<PendingBuiltin> = [],
     priv no_route: Vec<fn(mut Ctx<S>, S)>,
     priv no_method: Vec<fn(mut Ctx<S>, S)>,
     priv statics: StaticTable = StaticTable {},
@@ -84,6 +88,8 @@ pub enum BuildError {
     RateLimitNeedsProxy,
     /// [[Engine.secret]] was given a key shorter than [[MIN_SECRET_BYTES]].
     WeakSecret,
+    /// Built-in middleware ([[Engine.cors]] and the like) was given settings it can't use.
+    Middleware(str),
 }
 
 /// A new engine whose handlers borrow `state`.
@@ -156,7 +162,7 @@ pub fn Group.new<S>(prefix: str) -> Group<S> {
 pub fn Group.group<S>(g: Group<S>, prefix: str) -> Group<S> {
     let mws: Vec<fn(mut Ctx<S>, S)> = []
     for m in g.middleware { mws.push(m) }
-    Group<S> { prefix: join_paths(g.prefix, prefix), middleware: mws, routes: [], children: [] }
+    Group<S> { prefix: join_paths(g.prefix, prefix), middleware: mws, pending: g.pending.clone(), routes: [], children: [] }
 }
 
 /// Adds `child`'s routes to this group. `child`'s prefix and middleware are already complete,
@@ -175,7 +181,7 @@ pub fn Group.handle<S>(mut g: Group<S>, method: http.Method, path: str, h: fn(mu
     let hs: Vec<fn(mut Ctx<S>, S)> = []
     for m in g.middleware { hs.push(m) }
     hs.push(h)
-    g.routes.push(RouteDef<S> { method, path: join_paths(g.prefix, path), handlers: hs })
+    g.routes.push(RouteDef<S> { method, path: join_paths(g.prefix, path), handlers: hs, pre: g.pending.clone() })
 }
 
 /// Registers the chain `handlers` for `method` requests to `path` under the group's prefix.
@@ -183,7 +189,7 @@ pub fn Group.handle_chain<S>(mut g: Group<S>, method: http.Method, path: str, ha
     let hs: Vec<fn(mut Ctx<S>, S)> = []
     for m in g.middleware { hs.push(m) }
     for h in handlers { hs.push(h) }
-    g.routes.push(RouteDef<S> { method, path: join_paths(g.prefix, path), handlers: hs })
+    g.routes.push(RouteDef<S> { method, path: join_paths(g.prefix, path), handlers: hs, pre: g.pending.clone() })
 }
 
 /// Registers `h` for every common method on `path`.
@@ -191,7 +197,7 @@ pub fn Group.any<S>(mut g: Group<S>, path: str, h: fn(mut Ctx<S>, S)) {
     let hs: Vec<fn(mut Ctx<S>, S)> = []
     for m in g.middleware { hs.push(m) }
     hs.push(h)
-    g.routes.push(RouteDef<S> { method: .Get, any: true, path: join_paths(g.prefix, path), handlers: hs })
+    g.routes.push(RouteDef<S> { method: .Get, any: true, path: join_paths(g.prefix, path), handlers: hs, pre: g.pending.clone() })
 }
 
 /// Registers `h` for `GET` requests to `path`. `HEAD` requests are answered by it too.
@@ -218,6 +224,8 @@ pub struct Chain<S> {
     pub fns: [fn(mut Ctx<S>, S); 16],
     pub len: u8,
     pub full_path: str,
+    /// The built-ins that run before `fns`.
+    pub pre: BuiltinIds = BuiltinIds {},
 }
 
 /// A compiled, immutable application: the router, every route's handler chain, and the state.
@@ -236,6 +244,7 @@ pub struct App<S> {
     priv statics: StaticTable,
     priv limiter: Option<Limiter> = .None,
     priv keyring: Option<KeyRing> = .None,
+    priv builtins: Vec<Builtin> = [],
 }
 
 priv const ANY_METHODS: [http.Method; 7] = [.Get, .Post, .Put, .Patch, .Delete, .Options, .Trace]
@@ -246,7 +255,7 @@ priv fn flatten<S>(move g: Group<S>, mut out: Vec<RouteDef<S>>) {
     for c in move children { flatten<S>(move c, mut out) }
 }
 
-priv fn make_chain<S>(global: [fn(mut Ctx<S>, S)], local: [fn(mut Ctx<S>, S)], path: str, fallback: fn(mut Ctx<S>, S)) -> Chain<S> fails { BuildError } {
+priv fn make_chain<S>(global: [fn(mut Ctx<S>, S)], local: [fn(mut Ctx<S>, S)], path: str, fallback: fn(mut Ctx<S>, S), pre: BuiltinIds) -> Chain<S> fails { BuildError } {
     let total: u64 = global.len() + local.len()
     if total > MAX_CHAIN { fail BuildError.ChainTooLong { path: path.clone(), count: total } }
     let fns: [fn(mut Ctx<S>, S); 16] = [fallback; 16]
@@ -259,7 +268,32 @@ priv fn make_chain<S>(global: [fn(mut Ctx<S>, S)], local: [fn(mut Ctx<S>, S)], p
         fns[n] = f
         n += 1
     }
-    Chain<S> { fns, len: n.to_u8(), full_path: path.clone() }
+    Chain<S> { fns, len: n.to_u8(), full_path: path.clone(), pre }
+}
+
+/// Adds an `OPTIONS` route for each path whose group added CORS and that has none, so the
+/// preflight request reaches the group's built-ins. A plain `OPTIONS` request there gets `405`.
+priv fn add_preflight_routes<S>(mut defs: Vec<RouteDef<S>>, na: fn(mut Ctx<S>, S)) {
+    let extra: Vec<RouteDef<S>> = []
+    for d in defs {
+        if d.kind == KIND_WS_MESSAGE || d.kind == KIND_STREAM_STEP || !has_cors(d.pre) { continue }
+        let taken: bool = false
+        for o in defs {
+            if o.path == d.path && (o.any || o.method is .Options) { taken = true }
+        }
+        for o in extra {
+            if o.path == d.path { taken = true }
+        }
+        if !taken { extra.push(RouteDef<S> { method: .Options, path: d.path.clone(), handlers: [na], pre: d.pre.clone() }) }
+    }
+    for x in move extra { defs.push(move x) }
+}
+
+priv fn has_cors(list: [PendingBuiltin]) -> bool {
+    for p in list {
+        if p is .Cors(_) { return true }
+    }
+    false
 }
 
 priv fn default_not_found<S>(mut c: Ctx<S>, _s: S) {
@@ -281,7 +315,7 @@ priv fn not_allowed_fn<S>() -> fn(mut Ctx<S>, S) {
 /// Compiles the engine into an [[App]]. Fails when routes conflict, a pattern is malformed, or a
 /// chain is longer than [[MAX_CHAIN]].
 pub fn Engine.build<S>(move e: Engine<S>) -> App<S> fails { BuildError } {
-    let Engine { state, options, root, global, no_route, no_method, statics, limit, secret } = move e
+    let Engine { state, options, root, global, pending, no_route, no_method, statics, limit, secret } = move e
     let keyring: Option<KeyRing> = match secret {
         .Some(s) => .Some(KeyRing.of(s) ?? fail BuildError.WeakSecret),
         .None => .None,
@@ -293,8 +327,14 @@ pub fn Engine.build<S>(move e: Engine<S>) -> App<S> fails { BuildError } {
     }
     let defs: Vec<RouteDef<S>> = []
     flatten<S>(move root, mut defs)
+    let builtins: Vec<Builtin> = []
+    let global_pre: BuiltinIds = compile_builtins(BuiltinIds {}, pending, "", mut builtins)?
+    // Origins CORS lets call the app may also send it requests that change state.
+    cors_origins(pending, mut options.trusted_origins)
+    for d in defs { cors_origins(d.pre, mut options.trusted_origins) }
     let nf: fn(mut Ctx<S>, S) = not_found_fn<S>()
     let na: fn(mut Ctx<S>, S) = not_allowed_fn<S>()
+    add_preflight_routes<S>(mut defs, na)
     let b: http.RouterBuilder = http.RouterBuilder.new()
     let chains: Vec<Chain<S>> = []
     let ids: Vec<u32> = []
@@ -303,7 +343,9 @@ pub fn Engine.build<S>(move e: Engine<S>) -> App<S> fails { BuildError } {
     for d in defs {
         if d.handlers.is_empty() { fail BuildError.NoHandler { path: d.path.clone() } }
         let last: fn(mut Ctx<S>, S) = d.handlers[d.handlers.len() - 1]
-        let chain: Chain<S> = make_chain<S>(global, d.handlers, d.path, last)?
+        // Messages on an open WebSocket and steps of a stream already had their request's built-ins.
+        let pre: BuiltinIds = if d.kind == KIND_WS_MESSAGE || d.kind == KIND_STREAM_STEP { BuiltinIds {} } else { compile_builtins(global_pre, d.pre, d.path, mut builtins)? }
+        let chain: Chain<S> = make_chain<S>(global, d.handlers, d.path, last, pre)?
         let chain_idx: u32 = chains.len().to_u32()
         chains.push(move chain)
         let pattern: str = to_router_pattern(d.path)
@@ -331,16 +373,16 @@ pub fn Engine.build<S>(move e: Engine<S>) -> App<S> fails { BuildError } {
         err => fail BuildError.Conflict(std.text.show(err)),
     }
     let not_found: Chain<S> = if no_route.is_empty() {
-        make_chain<S>(global, [nf], "", nf)?
+        make_chain<S>(global, [nf], "", nf, global_pre)?
     } else {
-        make_chain<S>(global, no_route, "", nf)?
+        make_chain<S>(global, no_route, "", nf, global_pre)?
     }
     let not_allowed: Chain<S> = if no_method.is_empty() {
-        make_chain<S>(global, [na], "", na)?
+        make_chain<S>(global, [na], "", na, global_pre)?
     } else {
-        make_chain<S>(global, no_method, "", na)?
+        make_chain<S>(global, no_method, "", na, global_pre)?
     }
-    App<S> { state, options, router, chains, ids, defs: table, kinds, not_found, not_allowed, statics, limiter, keyring }
+    App<S> { state, options, router, chains, ids, defs: table, kinds, not_found, not_allowed, statics, limiter, keyring, builtins }
 }
 
 /// Sets the app's secret, which signed and private cookies and sessions need. Read it from the
@@ -381,7 +423,7 @@ pub fn Group.sse<S>(mut g: Group<S>, path: str, h: fn(mut Ctx<S>, S)) {
     let hs: Vec<fn(mut Ctx<S>, S)> = []
     for m in g.middleware { hs.push(m) }
     hs.push(h)
-    g.routes.push(RouteDef<S> { method: .Get, path: join_paths(g.prefix, path), handlers: hs, kind: KIND_SSE })
+    g.routes.push(RouteDef<S> { method: .Get, path: join_paths(g.prefix, path), handlers: hs, pre: g.pending.clone(), kind: KIND_SSE })
 }
 
 /// Registers `h` as a Server-Sent Events endpoint for `GET` requests to `path`; see [[Group.sse]].
@@ -408,7 +450,7 @@ pub fn Group.ws<S>(mut g: Group<S>, path: str, on_connect: fn(mut Ctx<S>, S), on
     let hs: Vec<fn(mut Ctx<S>, S)> = []
     for m in g.middleware { hs.push(m) }
     hs.push(on_connect)
-    g.routes.push(RouteDef<S> { method: .Get, path: full.clone(), handlers: hs, kind: KIND_WS })
+    g.routes.push(RouteDef<S> { method: .Get, path: full.clone(), handlers: hs, pre: g.pending.clone(), kind: KIND_WS })
     let ms: Vec<fn(mut Ctx<S>, S)> = []
     for m in g.middleware { ms.push(m) }
     ms.push(on_message)
@@ -437,7 +479,7 @@ pub fn Group.stream<S>(mut g: Group<S>, path: str, start: fn(mut Ctx<S>, S), ste
     let hs: Vec<fn(mut Ctx<S>, S)> = []
     for m in g.middleware { hs.push(m) }
     hs.push(start)
-    g.routes.push(RouteDef<S> { method: .Get, path: full.clone(), handlers: hs, kind: KIND_STREAM })
+    g.routes.push(RouteDef<S> { method: .Get, path: full.clone(), handlers: hs, pre: g.pending.clone(), kind: KIND_STREAM })
     let ss: Vec<fn(mut Ctx<S>, S)> = []
     for m in g.middleware { ss.push(m) }
     ss.push(step)

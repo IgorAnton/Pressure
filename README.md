@@ -102,6 +102,7 @@ no `SO_REUSEPORT`, so multi-core serving only applies on Linux and macOS.
 | Register a route | `e.get("/users/:id", h)` (also `post`, `put`, `patch`, `delete`, `head`, `options`, `any`) |
 | Route with its own middleware | `e.handle_chain(.Get, path, [mw, h])` |
 | Global middleware | `e.use(mw)` |
+| CORS, security headers, request ids | `e.cors(pressure.Cors { .. })`, `e.security_headers(..)`, `e.request_ids(..)` (also on groups) ([Built-in middleware](#built-in-middleware)) |
 | Route group | `let v1 = e.group("/v1"); v1.use(auth); ...; e.mount(move v1)` |
 | 404 / 405 handlers | `e.no_route(h)` / `e.no_method(h)` |
 | Path and query params | `c.param("id")`, `c.query("q")`, `c.default_query("q", "x")` |
@@ -133,8 +134,44 @@ priv fn auth(mut c: pressure.Ctx<State>, s: State) {
 }
 ```
 
-Built in: `pressure.cors_any<S>()`, `pressure.secure_headers<S>()` and
-`pressure.request_id<S>()`.
+### Built-in middleware
+
+CORS, security headers and request ids take settings. They're checked when the app is built,
+so a typo in a header fails `e.build()` instead of reaching a browser, and a request only
+compares strings and copies header lines that are already made.
+
+```blood
+e.security_headers(pressure.SecurityHeaders {
+    content_security_policy: "default-src 'self'",
+    hsts_max_age_s: 63_072_000,       // only once the site is served over HTTPS
+})
+e.request_ids(pressure.RequestIds { header: "X-Request-Id" })
+
+let api = e.group("/api")
+api.cors(pressure.Cors {
+    origins: ["https://app.example"],  // empty: every origin, without credentials
+    credentials: true,
+    expose: ["X-Total"],
+})
+api.get("/items", list_items)
+e.mount(move api)
+```
+
+- **`Cors`** answers preflight requests itself (`204`, or `403` for an origin that isn't
+  allowed), including on group paths with no `OPTIONS` route, and tags other answers with
+  `Access-Control-Allow-Origin` and `Vary: Origin`. Origins it lists are also trusted by the
+  [cross-origin check](#security-defaults), so the page can `POST` too. Settings that can't
+  work, such as credentials for every origin, fail the build.
+- **`SecurityHeaders`** sets `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`
+  and `Cross-Origin-Opener-Policy` by default, plus `Content-Security-Policy`,
+  `Permissions-Policy` and HSTS when you give them. A header set to `""` is left out.
+- **`RequestIds`** echoes an incoming id (letters, digits and `-_.:` only, up to `max_len`)
+  and stores it under the key `request_id`.
+
+They run before your own middleware: global ones first, then each group's, for the group's
+routes added after the call, at most 8 per route. Your own middleware can keep its settings
+in the app state. The older `pressure.cors_any<S>()`, `pressure.secure_headers<S>()`,
+`pressure.request_id<S>()` and `pressure.hsts<S>()` still work with `e.use`.
 
 ## Runtime
 
@@ -207,13 +244,15 @@ things to know:
   WebSocket handshakes from another origin get `403` too (cross-site WebSocket hijacking).
   Requests with neither header come from programs, not browsers, and aren't checked. Allow
   other sites with `e.options.trusted_origins = ["https://app.example.com"]` (or `["*"]`), or
-  turn the check off with `e.options.cross_origin_protection = false`. If you use
-  `cors_any()` for a browser API on another origin, list that origin. Behind a proxy, pass the
+  turn the check off with `e.options.cross_origin_protection = false`. Origins listed in
+  `pressure.Cors` are trusted already; with `cors_any()` or `Cors` for every origin, list the
+  origins that may change state here. Behind a proxy, pass the
   original `Host` through (`proxy_set_header Host $host`).
 - **Request bodies** are capped by `config.limits.max_body`, WebSocket messages at 1 MiB, and
   a WebSocket reader that falls 4 MiB behind is closed.
-- **HSTS.** `e.use(pressure.hsts<State>())` tells browsers to use only HTTPS for the site
-  from then on. Add it only once the site is served over HTTPS.
+- **HSTS.** `pressure.SecurityHeaders { hsts_max_age_s: 63_072_000 }` (or
+  `e.use(pressure.hsts<State>())`) tells browsers to use only HTTPS for the site from then
+  on. Add it only once the site is served over HTTPS.
 
 ## HTTPS for development
 

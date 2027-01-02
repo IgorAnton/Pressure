@@ -186,6 +186,8 @@ jobs:
           priv fn app() -> pressure.App<State> fails { pressure.BuildError } {
               let e = pressure.Engine.new(State {})
               e.options.access_log = true
+              e.security_headers(pressure.SecurityHeaders { content_security_policy: "default-src 'self'" })
+              e.cors(pressure.Cors { origins: ["https://app.example"] })
               e.get("/", hello)
               e.build()?
           }
@@ -216,5 +218,8 @@ jobs:
           ./consumer & pid=$!
           for i in $(seq 1 50); do curl -fs http://127.0.0.1:18080/ >/dev/null && break; sleep 0.1; done
           test "$(curl -fs http://127.0.0.1:18080/)" = "hello"
+          curl -fsi -H 'Origin: https://app.example' http://127.0.0.1:18080/ | tr -d '\r' > head.txt
+          grep -qx "Content-Security-Policy: default-src 'self'" head.txt
+          grep -qx 'Access-Control-Allow-Origin: https://app.example' head.txt
           kill -INT "$pid"
           wait "$pid"

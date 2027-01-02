@@ -186,17 +186,17 @@ pub fn Shard.serve<S>(mut h: Shard<S>, req: http.WireRequest, rx: [u8], date: [u
     let c: Ctx<S> = match routed {
         .Found { chain, .. } => {
             let ch: view Chain<S> = h.app.chains[chain.to_u64()]
-            Ctx.open<S>(move request, ch.fns, ch.len, ch.full_path, move bufs)
+            Ctx.open<S>(move request, ch.fns, ch.len, ch.full_path, move bufs, ch.pre)
         },
         .WrongMethod => {
             let ch: view Chain<S> = h.app.not_allowed
-            let c0: Ctx<S> = Ctx.open<S>(move request, ch.fns, ch.len, "", move bufs)
+            let c0: Ctx<S> = Ctx.open<S>(move request, ch.fns, ch.len, "", move bufs, ch.pre)
             let _ = c0.header_set("Allow", allow)
             c0
         },
         .Missing => {
             let ch: view Chain<S> = h.app.not_found
-            Ctx.open<S>(move request, ch.fns, ch.len, "", move bufs)
+            Ctx.open<S>(move request, ch.fns, ch.len, "", move bufs, ch.pre)
         },
     }
     h.app.prepare(mut c, h.date_ms)

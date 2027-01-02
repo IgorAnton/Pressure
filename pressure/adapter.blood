@@ -56,15 +56,15 @@ pub fn App.open_ctx<S>(app: App<S>, mut req: http.Request, now_ms: u64 = 0) -> C
     let bufs: Buffers = Buffers.new()
     let c: Ctx<S> = if status_in == 200u16 && route.to_u64() < app.ids.len() {
         let ch: view Chain<S> = app.chains[app.ids[route.to_u64()].to_u64()]
-        Ctx.open<S>(move owned, ch.fns, ch.len, ch.full_path, move bufs)
+        Ctx.open<S>(move owned, ch.fns, ch.len, ch.full_path, move bufs, ch.pre)
     } else if status_in == 405u16 && app.options.handle_method_not_allowed {
         let ch: view Chain<S> = app.not_allowed
-        let c0: Ctx<S> = Ctx.open<S>(move owned, ch.fns, ch.len, "", move bufs)
+        let c0: Ctx<S> = Ctx.open<S>(move owned, ch.fns, ch.len, "", move bufs, ch.pre)
         let _ = c0.header_set("Allow", allow)
         c0
     } else {
         let ch: view Chain<S> = app.not_found
-        Ctx.open<S>(move owned, ch.fns, ch.len, "", move bufs)
+        Ctx.open<S>(move owned, ch.fns, ch.len, "", move bufs, ch.pre)
     }
     app.prepare(mut c, now_ms)
     c

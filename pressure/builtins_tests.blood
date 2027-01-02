@@ -1,0 +1,211 @@
+namespace pressure
+
+@derive(Copy)
+priv struct BState {}
+
+priv fn b_ok(mut c: Ctx<BState>, _s: BState) {
+    c.text(200, "ok")
+}
+
+priv fn b_echo_id(mut c: Ctx<BState>, _s: BState) {
+    c.text(200, c.get("request_id") ?? "none")
+}
+
+priv fn b_shard(move e: Engine<BState>) -> Shard<BState> fails { BuildError } {
+    Shard.new(e.build()?)
+}
+
+priv fn b_error(move e: Engine<BState>) -> str {
+    match try e.build() {
+        .Ok(_) => "",
+        .Err(BuildError.Middleware(m)) => m,
+        .Err(_) => "another error",
+    }
+}
+
+priv fn b_api_origins() -> Cors {
+    Cors { origins: ["https://app.example", "https://admin.example"], credentials: true, expose: ["X-Total"] }
+}
+
+test "cors with a list of origins echoes only the listed ones" {
+    let e = Engine.new(BState {})
+    e.cors(b_api_origins())
+    e.get("/items", b_ok)
+    let s = b_shard(move e)?
+    let ok = s.call(.Get, "/items", "Origin: https://APP.example\r\n")
+    assert ok.status == 200
+    assert ok.header("Access-Control-Allow-Origin") == .Some("https://APP.example")
+    assert ok.header("Access-Control-Allow-Credentials") == .Some("true")
+    assert ok.header("Access-Control-Expose-Headers") == .Some("X-Total")
+    assert ok.header("Vary") == .Some("Origin")
+    let other = s.call(.Get, "/items", "Origin: https://evil.example\r\n")
+    assert other.status == 200
+    assert other.header("Access-Control-Allow-Origin") is .None
+    assert other.header("Access-Control-Allow-Credentials") is .None
+    assert other.header("Vary") == .Some("Origin")
+    let plain = s.call(.Get, "/items")
+    assert plain.header("Access-Control-Allow-Origin") is .None
+}
+
+test "cors preflight is answered before routing, and refused for other origins" {
+    let e = Engine.new(BState {})
+    e.cors(b_api_origins())
+    e.post("/items", b_ok)
+    let s = b_shard(move e)?
+    let pre = s.call(.Options, "/items", "Origin: https://admin.example\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type\r\n")
+    assert pre.status == 204
+    assert pre.header("Access-Control-Allow-Origin") == .Some("https://admin.example")
+    assert pre.header("Access-Control-Allow-Methods") == .Some("GET, HEAD, POST, PUT, PATCH, DELETE")
+    assert pre.header("Access-Control-Allow-Headers") == .Some("Content-Type, Authorization")
+    assert pre.header("Access-Control-Max-Age") == .Some("600")
+    // Preflight answers don't list what only real answers expose.
+    assert pre.header("Access-Control-Expose-Headers") is .None
+    let refused = s.call(.Options, "/items", "Origin: https://evil.example\r\nAccess-Control-Request-Method: POST\r\n")
+    assert refused.status == 403
+    assert refused.header("Access-Control-Allow-Origin") is .None
+    // A path with no route still gets its preflight answered.
+    let unrouted = s.call(.Options, "/nothing", "Origin: https://app.example\r\nAccess-Control-Request-Method: GET\r\n")
+    assert unrouted.status == 204
+}
+
+test "origins cors allows are trusted for requests that change state" {
+    let e = Engine.new(BState {})
+    e.cors(b_api_origins())
+    e.post("/items", b_ok)
+    let s = b_shard(move e)?
+    let listed = s.call(.Post, "/items", "Origin: https://app.example\r\nSec-Fetch-Site: cross-site\r\n", "x")
+    assert listed.status == 200
+    let other = s.call(.Post, "/items", "Origin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\n", "x")
+    assert other.status == 403
+}
+
+test "cors for any origin sends a wildcard, and echoes asked headers when none are listed" {
+    let e = Engine.new(BState {})
+    e.cors(Cors { headers: [], max_age_s: 0 })
+    e.get("/items", b_ok)
+    let s = b_shard(move e)?
+    let r = s.call(.Get, "/items", "Origin: https://anyone.example\r\n")
+    assert r.header("Access-Control-Allow-Origin") == .Some("*")
+    assert r.header("Vary") is .None
+    let pre = s.call(.Options, "/items", "Origin: https://anyone.example\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: x-token\r\n")
+    assert pre.status == 204
+    assert pre.header("Access-Control-Allow-Headers") == .Some("x-token")
+    assert pre.header("Access-Control-Max-Age") is .None
+}
+
+test "cors settings that can't work fail the build" {
+    let e1 = Engine.new(BState {})
+    e1.cors(Cors { credentials: true })
+    assert b_error(move e1).contains("credentials need a list of origins")
+    let e2 = Engine.new(BState {})
+    e2.cors(Cors { origins: ["https://app.example/"] })
+    assert b_error(move e2).contains("is not an origin")
+    let e3 = Engine.new(BState {})
+    e3.cors(Cors { origins: ["*"] })
+    assert b_error(move e3).contains("is not an origin")
+    let e4 = Engine.new(BState {})
+    e4.cors(Cors { origins: ["https://app.example"], headers: ["X-A\r\nSet-Cookie: x=1"] })
+    assert b_error(move e4).contains("Access-Control-Allow-Headers")
+}
+
+test "security headers are configurable, and apply to unmatched paths too" {
+    let e = Engine.new(BState {})
+    e.security_headers(SecurityHeaders {
+        frame_options: "",
+        content_security_policy: "default-src 'self'",
+        permissions_policy: "camera=()",
+        hsts_max_age_s: 86_400,
+        hsts_preload: true,
+    })
+    e.get("/", b_ok)
+    let s = b_shard(move e)?
+    for path in ["/", "/missing"] {
+        let r = s.call(.Get, path)
+        assert r.header("X-Content-Type-Options") == .Some("nosniff")
+        assert r.header("X-Frame-Options") is .None
+        assert r.header("Referrer-Policy") == .Some("strict-origin-when-cross-origin")
+        assert r.header("Cross-Origin-Opener-Policy") == .Some("same-origin")
+        assert r.header("Content-Security-Policy") == .Some("default-src 'self'")
+        assert r.header("Permissions-Policy") == .Some("camera=()")
+        assert r.header("Strict-Transport-Security") == .Some("max-age=86400; includeSubDomains; preload")
+    }
+    let bad = Engine.new(BState {})
+    bad.security_headers(SecurityHeaders { content_security_policy: "a\nb" })
+    assert b_error(move bad).contains("Content-Security-Policy")
+}
+
+test "group built-ins apply only to the group's later routes" {
+    let e = Engine.new(BState {})
+    e.get("/page", b_ok)
+    let api = e.group("/api")
+    api.get("/before", b_ok)
+    api.cors(Cors { origins: ["https://app.example"] })
+    api.security_headers(SecurityHeaders { content_security_policy: "default-src 'none'" })
+    api.get("/after", b_ok)
+    let v2 = api.group("/v2")
+    v2.get("/items", b_ok)
+    api.mount(move v2)
+    e.mount(move api)
+    let s = b_shard(move e)?
+    let origin: str = "Origin: https://app.example\r\n"
+    assert s.call(.Get, "/page", origin).header("Access-Control-Allow-Origin") is .None
+    assert s.call(.Get, "/api/before", origin).header("Access-Control-Allow-Origin") is .None
+    let after = s.call(.Get, "/api/after", origin)
+    assert after.header("Access-Control-Allow-Origin") == .Some("https://app.example")
+    assert after.header("Content-Security-Policy") == .Some("default-src 'none'")
+    let child = s.call(.Get, "/api/v2/items", origin)
+    assert child.header("Access-Control-Allow-Origin") == .Some("https://app.example")
+    assert s.call(.Get, "/page").header("Content-Security-Policy") is .None
+}
+
+test "a group's cors answers preflight requests for its routes" {
+    let e = Engine.new(BState {})
+    let api = e.group("/api")
+    api.cors(Cors { origins: ["https://app.example"] })
+    api.put("/items/:id", b_ok)
+    api.delete("/items/:id", b_ok)
+    api.options("/own", b_ok)
+    api.get("/own", b_ok)
+    e.mount(move api)
+    e.get("/page", b_ok)
+    let s = b_shard(move e)?
+    let ask: str = "Origin: https://app.example\r\nAccess-Control-Request-Method: PUT\r\n"
+    let pre = s.call(.Options, "/api/items/7", ask)
+    assert pre.status == 204
+    assert pre.header("Access-Control-Allow-Origin") == .Some("https://app.example")
+    assert s.call(.Options, "/api/items/7", "Origin: https://evil.example\r\nAccess-Control-Request-Method: PUT\r\n").status == 403
+    // A plain OPTIONS request is still not a route there.
+    assert s.call(.Options, "/api/items/7").status == 405
+    // A route's own OPTIONS handler runs after the group's CORS.
+    assert s.call(.Options, "/api/own", ask).status == 204
+    assert s.call(.Options, "/api/own").body == "ok"
+    // Paths outside the group get no CORS.
+    assert s.call(.Options, "/page", ask).header("Access-Control-Allow-Origin") is .None
+}
+
+test "request ids echo a safe incoming id in the configured header" {
+    let e = Engine.new(BState {})
+    e.request_ids(RequestIds { header: "X-Trace-Id", max_len: 16 })
+    e.get("/id", b_echo_id)
+    let s = b_shard(move e)?
+    let r = s.call(.Get, "/id", "X-Trace-Id: abc-123.x:y_z\r\n")
+    assert r.body == "abc-123.x:y_z"
+    assert r.header("X-Trace-Id") == .Some("abc-123.x:y_z")
+    let unsafe = s.call(.Get, "/id", "X-Trace-Id: a b\r\n")
+    assert unsafe.body == "none"
+    assert unsafe.header("X-Trace-Id") is .None
+    let long = s.call(.Get, "/id", "X-Trace-Id: 0123456789abcdefg\r\n")
+    assert long.body == "none"
+    let other = s.call(.Get, "/id", "X-Request-Id: abc\r\n")
+    assert other.body == "none"
+    let bad = Engine.new(BState {})
+    bad.request_ids(RequestIds { header: "Bad Header" })
+    assert b_error(move bad).contains("not a header name")
+}
+
+test "a route with too many built-ins fails the build" {
+    let e = Engine.new(BState {})
+    for _ in 0..MAX_BUILTINS + 1 { e.security_headers(SecurityHeaders {}) }
+    e.get("/", b_ok)
+    assert b_error(move e).contains("the most is 8")
+}
