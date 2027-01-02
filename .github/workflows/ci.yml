@@ -144,6 +144,10 @@ jobs:
       - name: Fetch Pressure into a new project
         run: |
           set -euo pipefail
+          # A path new to every run: the cached package store keeps a Git mirror per URL, and
+          # one left from an earlier commit can't be updated from this shallow checkout.
+          src="$RUNNER_TEMP/pressure-src-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          git clone -q "$GITHUB_WORKSPACE" "$src"
           dir="$RUNNER_TEMP/consumer"
           rm -rf "$dir" && mkdir -p "$dir" && cd "$dir"
           cat > package.blood <<EOF
@@ -152,7 +156,7 @@ jobs:
               version: "0.1.0"
               entry: "consumer.main"
               deps: [
-                  Dep { name: "pressure", source: .Git { url: "file://$GITHUB_WORKSPACE", rev: "$GITHUB_SHA", path: "pressure" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+                  Dep { name: "pressure", source: .Git { url: "file://$src", rev: "$GITHUB_SHA", path: "pressure" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
                   Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
               ]
               grants: [
