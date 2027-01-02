@@ -36,7 +36,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 Pressure needs Blood 0.0.28 and Clang 16 or newer. In your package:
 
 ```sh
-blood pkg add github:IgorAnton/Pressure@v0.5.0 --path pressure --caps .Clock,.Env,.Fs,.Net,.Process,.Random,.Scheduler,.Stdio
+blood pkg add github:IgorAnton/Pressure@v0.5.1 --path pressure --caps .Clock,.Env,.Fs,.Net,.Process,.Random,.Scheduler,.Stdio
 ```
 
 Blood then asks you to approve what Pressure's own dependencies may touch: it prints the grants
@@ -49,7 +49,7 @@ Package {
     deps: [
         Dep {
             name: "pressure"
-            source: .Git { url: "https://github.com/IgorAnton/Pressure", tag: "v0.5.0", path: "pressure" }
+            source: .Git { url: "https://github.com/IgorAnton/Pressure", tag: "v0.5.1", path: "pressure" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
     ]
