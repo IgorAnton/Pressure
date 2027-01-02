@@ -187,6 +187,7 @@ priv fn serve_stream_core(listener: std.os.Fd, config: Config, stop: std.sync.At
             // Events other processes published, added to this hub without forwarding them back.
             relay_peer_events()
             ws.deliver()
+            ws.expire(now.ms)
             ws.release(mut reactor)
             http.flush_sse_hub_sockets(mut reactor, sockets, now.ms)
             if !reactor.is_draining() && (stop.load(.Acquire) || Stopper.stopping()) {

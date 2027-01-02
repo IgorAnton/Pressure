@@ -57,6 +57,9 @@ pub struct Options {
     pub secure_cookies: bool = true,
     /// How long a session lasts after it last changed, in seconds (7 days).
     pub session_max_age_s: u64 = 604_800,
+    /// How many messages (and pings) each WebSocket may send: a socket that goes over is
+    /// closed with `1008` (policy violation). `per_second: 0` turns the limit off.
+    pub ws_messages: WsMessageLimit = WsMessageLimit {},
 }
 
 /// The route table under construction. `S` is the application state every

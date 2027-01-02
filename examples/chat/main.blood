@@ -34,6 +34,8 @@ priv fn said(mut c: pressure.Ctx<State>, _s: State) {
 pub fn app(public_dir: str) -> pressure.App<State> needs { std.sys.Fs } fails { pressure.BuildError, pressure.StaticError } {
     let e = pressure.Engine.new(State {})
     e.options.server_header = "pressure"
+    // A person types far slower than this; a script flooding the room is cut off.
+    e.options.ws_messages = pressure.WsMessageLimit { per_second: 20, burst: 60 }
     e.ws("/ws/:room", join, said)
     e.static_dir("/", public_dir)?
     e.build()?

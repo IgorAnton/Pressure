@@ -35,7 +35,40 @@ priv fn talk() -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.
     if next_text(mut bob, dl)? != "bye" { return "bob was not told bye" }
     if next_text(mut bob, dl)? != "(closed)" { return "bob's socket stayed open" }
     if next_text(mut ada, dl)? != "bob left" { return "ada did not see bob leave" }
-    ""
+    // A client flooding the room goes over its message budget and is closed with 1008.
+    let eve: http.WsConn = http.WsConn.connect("$base/flood?name=eve", [], .None, cfg)?
+    defer eve.close(http.WsClose.normal(), 1_000u64)
+    if next_text(mut eve, dl)? != "welcome to flood, eve" { return "eve was not welcomed" }
+    let sent: u64 = 0
+    for i in 0..200 {
+        // The server closes the socket once she is over budget, so a send may fail.
+        if try { eve.send_text("spam $i", dl)? } is .Err(_) { break }
+        sent += 1
+        let now: u64 = http.read_deadline(std.sys.Clock.now(), 1u64)
+        if closed_code(mut eve, now) is .Some(code) { return flood_verdict(code, sent) }
+    }
+    match closed_code(mut eve, dl) {
+        .Some(code) => flood_verdict(code, sent),
+        .None => "eve was never cut off",
+    }
+}
+
+/// The close code once `conn` has been closed by the server, reading what arrives until
+/// `deadline`; `.None` if it is still open then. A read that times out or fails ends it.
+priv fn closed_code(mut conn: http.WsConn, deadline: u64) -> Option<u16> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    loop {
+        match try { conn.next_event(deadline)? } {
+            .Ok(.Some(.Closed(.Clean(.Status { code, .. })))) => return .Some(code),
+            .Ok(.Some(.Closed(_))) => return .Some(0u16),
+            .Ok(.Some(_)) => (),
+            .Ok(.None) | .Err(_) => return .None,
+        }
+    }
+}
+
+priv fn flood_verdict(code: u16, sent: u64) -> str {
+    // The budget is 60 at once: she gets past that before being cut off, but not far.
+    if code == 1008u16 && sent >= 60 { "" } else { "eve was closed with $code after $sent messages" }
 }
 
 test "two clients chat in a room over real sockets" {

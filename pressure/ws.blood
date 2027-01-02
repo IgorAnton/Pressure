@@ -76,6 +76,8 @@ pub fn App.ws_accept<S>(app: App<S>, meta: http.RequestMeta, mut req: http.Reque
     }
     if !app.options.server_header.is_empty() { set_stream_header(mut head, "Server", app.options.server_header) }
     add_private(mut head, WS_TARGET, std.enc.hex_str(std.bytes.of_str(target)))
+    let lim: WsMessageLimit = app.options.ws_messages
+    add_private(mut head, WS_LIMIT, "${lim.per_second},${lim.burst}")
     for t in subs { add_private(mut head, WS_SUB, std.enc.hex_str(std.bytes.of_str(t))) }
     for f in frames { add_private(mut head, WS_INIT, std.enc.hex_str(std.bytes.of_str(f.data))) }
     app.log_request(.Get, path, 101u16, started, logs)
@@ -105,6 +107,15 @@ priv const WS_TARGET: str = "X-Pressure-Ws-Target"
 priv const WS_SUB: str = "X-Pressure-Ws-Sub"
 priv const WS_INIT: str = "X-Pressure-Ws-Init"
 priv const WS_CLOSE: str = "X-Pressure-Ws-Close"
+priv const WS_LIMIT: str = "X-Pressure-Ws-Limit"
+
+/// The limit a handshake's `WS_LIMIT` header carries; without one, no limit.
+priv fn parse_ws_limit(v: Option<str>) -> WsMessageLimit {
+    let .Some(text) = v else { return WsMessageLimit { per_second: 0 } }
+    let comma: u64 = std.text.find_byte_in(text, 0, text.len(), ',')
+    if comma >= text.len() { return WsMessageLimit { per_second: 0 } }
+    WsMessageLimit { per_second: std.num.parse_u64(text[..comma]) ?? 0, burst: std.num.parse_u64(text[comma + 1..]) ?? 0 }
+}
 
 priv fn add_private(mut head: http.ResponseHead, name: str, value: str) needs { std.sys.Stdio } {
     head.headers.append(name, value) catch {
@@ -124,6 +135,7 @@ pub struct WsAdopted {
     pub target: str,
     pub subs: Vec<str>,
     pub inits: Vec<str>,
+    pub limit: WsMessageLimit = WsMessageLimit { per_second: 0 },
 }
 
 /// A WebSocket handshake the Exchange answered with `101`, waiting for its socket.
@@ -132,6 +144,7 @@ pub struct WsPending {
     pub target: str,
     pub subs: Vec<str>,
     pub inits: Vec<str>,
+    pub limit: WsMessageLimit = WsMessageLimit { per_second: 0 },
 }
 
 priv struct WsInboxState {
@@ -197,10 +210,12 @@ pub layer pressure.WsWrap: http.Exchange needs { http.Exchange, WsInbox, Streams
                 let target: str = hex_text(head.headers.get(WS_TARGET) ?? "")
                 let subs: Vec<str> = [hex_text(v) for v in head.headers.get_all(WS_SUB)]
                 let inits: Vec<str> = [hex_text(v) for v in head.headers.get_all(WS_INIT)]
+                let limit: WsMessageLimit = parse_ws_limit(head.headers.get(WS_LIMIT))
+                head.headers.remove(WS_LIMIT)
                 head.headers.remove(WS_TARGET)
                 head.headers.remove(WS_SUB)
                 head.headers.remove(WS_INIT)
-                WsInbox.prepare(meta.request_id, WsPending { route: flight.raw().to_u32(), target, subs, inits })
+                WsInbox.prepare(meta.request_id, WsPending { route: flight.raw().to_u32(), target, subs, inits, limit })
                 .Upgrade { head, flight }
             },
             .Pull { head, flight } => {
@@ -228,7 +243,7 @@ pub layer pressure.WsWrap: http.Exchange needs { http.Exchange, WsInbox, Streams
         let .Some(p) = WsInbox.claim(meta.request_id) else { return .Some(d) }
         let buffered: Vec<u8> = d.buffered_view().to_vec()
         let (conn, fd, _rest) = d.into_raw()
-        WsInbox.adopt(WsAdopted { conn, fd, buffered, route: p.route, target: p.target, subs: p.subs, inits: p.inits })
+        WsInbox.adopt(WsAdopted { conn, fd, buffered, route: p.route, target: p.target, subs: p.subs, inits: p.inits, limit: p.limit })
         .None
     }
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
@@ -257,7 +272,16 @@ priv struct WsConn {
     open: bool = true,
     writing: bool = false,
     closing: bool = false,
+    limit: WsMessageLimit = WsMessageLimit { per_second: 0 },
+    bucket: WsBucket = WsBucket {},
+    /// Its Close frame is sent and its sending side shut: waiting for the client to close.
+    lingering: bool = false,
+    /// When a lingering socket is dropped anyway, in ms (`0` until the loop first sees it).
+    linger_until: u64 = 0,
 }
+
+/// How long a socket the server closed waits for the client to close its side, in ms.
+priv const WS_LINGER_MS: u64 = 2_000
 
 /// The WebSocket half of [[serve_stream]]: its own poller over upgraded sockets.
 pub struct WsSockets {
@@ -273,6 +297,8 @@ pub struct WsSockets {
     priv writers: u64 = 0,
     /// Dropped sockets, closed by [[WsSockets.release]] once the reactor stops watching them.
     priv doomed: Vec<i32> = [],
+    /// Sockets waiting for the client to close after the server's Close frame.
+    priv lingering: u64 = 0,
     /// Other descriptors the reactor watches for this loop, unwatched by [[WsSockets.close_all]].
     priv extra: Vec<i32> = [],
 }
@@ -335,6 +361,7 @@ pub fn WsSockets.adopt(mut w: WsSockets, router: http.Router, mut reactor: http.
             rx: std.bytes.Bytes.new(),
             tx: std.bytes.Bytes.new(),
             frames: WsFrames { partial: std.bytes.Bytes.new() },
+            limit: a.limit,
         }
         c.rx.push_bytes(a.buffered)
         if slot == w.conns.len() { w.conns.push(move c) } else { w.conns[slot] = move c }
@@ -363,6 +390,10 @@ pub fn WsSockets.poll(mut w: WsSockets, router: http.Router) needs { http.Exchan
     for ev in ready {
         let slot: u64 = ev.token.raw
         if slot >= w.conns.len() || !w.conns[slot].open { continue }
+        if w.conns[slot].lingering {
+            if ev.readable || ev.hangup || ev.error { w.discard(slot) }
+            continue
+        }
         if ev.writable { w.flush(slot) }
         if ev.readable || ev.hangup || ev.error {
             if w.read(slot) { w.process(slot, router) }
@@ -426,10 +457,12 @@ priv fn WsSockets.process(mut w: WsSockets, slot: u64, router: http.Router) need
             .Fail { code } => return w.fail(slot, code),
             .Message { payload, consumed } => {
                 w.conns[slot].rx.consume(consumed)
+                if !w.spend(slot) { return w.fail(slot, 1008u16) }
                 w.dispatch(slot, payload, router)
             },
             .Pong { payload, consumed } => {
                 w.conns[slot].rx.consume(consumed)
+                if !w.spend(slot) { return w.fail(slot, 1008u16) }
                 let pong: std.bytes.Bytes = std.bytes.Bytes.new()
                 http.ws_encode_frame_into(mut pong, true, 0xAu8, payload, .None)
                 w.queue_raw(slot, pong)
@@ -444,6 +477,13 @@ priv fn WsSockets.process(mut w: WsSockets, slot: u64, router: http.Router) need
             .Skip { consumed } => w.conns[slot].rx.consume(consumed),
         }
     }
+}
+
+/// Spends one message of socket `slot`'s budget ([[Options.ws_messages]]).
+priv fn WsSockets.spend(mut w: WsSockets, slot: u64) -> bool needs { std.sys.Clock } {
+    let limit: WsMessageLimit = w.conns[slot].limit
+    if limit.per_second == 0 { return true }
+    w.conns[slot].bucket.spend(limit, std.sys.Clock.now() / 1_000_000)
 }
 
 /// Runs one message through the Exchange as a `CONNECT` request to the handshake's target.
@@ -515,7 +555,7 @@ priv fn WsSockets.flush(mut w: WsSockets, slot: u64) needs { std.sys.Net, std.sy
                 let rearmed: Result<(), std.sys.IoError> = try std.sys.Poll.modify(mut w.poller, w.conns[slot].fd, std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))
                 if rearmed is .Err(_) { return w.drop_conn(slot) }
             }
-            if w.conns[slot].closing { w.drop_conn(slot) }
+            if w.conns[slot].closing { w.linger(slot) }
             return
         }
         match sock_send(w.conns[slot].fd, w.conns[slot].tx, w.conns[slot].tx_at) {
@@ -535,8 +575,51 @@ priv fn WsSockets.flush(mut w: WsSockets, slot: u64) needs { std.sys.Net, std.sy
     }
 }
 
-priv fn WsSockets.finish_close(mut w: WsSockets, slot: u64) needs { std.sys.Poll, http.SseHub } {
-    if w.conns[slot].open && w.conns[slot].tx_at >= w.conns[slot].tx.len() { w.drop_conn(slot) }
+priv fn WsSockets.finish_close(mut w: WsSockets, slot: u64) needs { std.sys.Net, std.sys.Poll, http.SseHub } {
+    if w.conns[slot].open && w.conns[slot].tx_at >= w.conns[slot].tx.len() { w.linger(slot) }
+}
+
+/// After the server's Close frame is out: shuts the socket's sending side and waits for the
+/// client to close its own. Closing at once, with the client's messages still unread, would
+/// reset the connection, and the client could lose the Close frame (and its code).
+priv fn WsSockets.linger(mut w: WsSockets, slot: u64) needs { std.sys.Net, std.sys.Poll, http.SseHub } {
+    if !w.conns[slot].open || w.conns[slot].lingering { return }
+    let f: std.os.Fd = std.os.from_raw(w.conns[slot].fd)
+    let shut: Result<(), std.sys.IoError> = try std.sys.Net.shutdown_write(f)
+    let _ = std.os.into_raw(move f)
+    if shut is .Err(_) { return w.drop_conn(slot) }
+    w.conns[slot].lingering = true
+    w.lingering += 1
+    // Nothing more is sent to it.
+    http.SseHub.unsubscribe_all(w.conns[slot].conn)
+    let _ = w.by_conn.remove(w.conns[slot].conn.raw())
+    w.discard(slot)
+}
+
+/// Reads and throws away what a lingering socket sent, dropping it once the client closed.
+priv fn WsSockets.discard(mut w: WsSockets, slot: u64) needs { std.sys.Net, std.sys.Poll, http.SseHub } {
+    loop {
+        w.conns[slot].rx.clear()
+        match sock_recv(w.conns[slot].fd, mut w.conns[slot].rx, 65_536) {
+            .Ok(0) => return w.drop_conn(slot),
+            .Ok(_) => (),
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => return,
+            .Err(_) => return w.drop_conn(slot),
+        }
+    }
+}
+
+/// Drops lingering sockets whose client hasn't closed within [[WS_LINGER_MS]]. Call every turn.
+pub fn WsSockets.expire(mut w: WsSockets, now_ms: u64) needs { std.sys.Poll, http.SseHub } {
+    if w.lingering == 0 { return }
+    for i in 0..w.conns.len() {
+        if !w.conns[i].open || !w.conns[i].lingering { continue }
+        if w.conns[i].linger_until == 0 {
+            w.conns[i].linger_until = now_ms + WS_LINGER_MS
+        } else if now_ms >= w.conns[i].linger_until {
+            w.drop_conn(i)
+        }
+    }
 }
 
 priv fn WsSockets.fail(mut w: WsSockets, slot: u64, code: u16) needs { std.sys.Net, std.sys.Poll, http.SseHub } {
@@ -548,6 +631,11 @@ priv fn WsSockets.fail(mut w: WsSockets, slot: u64, code: u16) needs { std.sys.N
 priv fn WsSockets.drop_conn(mut w: WsSockets, slot: u64) needs { std.sys.Poll, http.SseHub } {
     if !w.conns[slot].open { return }
     w.conns[slot].open = false
+    if w.conns[slot].lingering {
+        w.conns[slot].lingering = false
+        w.conns[slot].linger_until = 0
+        w.lingering -= 1
+    }
     if w.conns[slot].writing {
         w.conns[slot].writing = false
         w.writers -= 1

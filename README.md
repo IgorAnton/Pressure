@@ -250,6 +250,13 @@ things to know:
   original `Host` through (`proxy_set_header Host $host`).
 - **Request bodies** are capped by `config.limits.max_body`, WebSocket messages at 1 MiB, and
   a WebSocket reader that falls 4 MiB behind is closed.
+- **WebSocket messages.** Each socket may send 200 messages at once, refilled at 100 a
+  second (pings count too). One that goes over is closed with `1008` (policy violation).
+  Change it with `e.options.ws_messages = pressure.WsMessageLimit { per_second: 20, burst: 60 }`,
+  or turn it off with `per_second: 0`. It's kept per socket, so `e.rate_limit` (which
+  counts handshakes) is what stops a client opening many sockets. When the server closes a
+  socket, it waits up to 2 s for the client to close its side, so the client gets the close
+  code instead of a reset connection.
 - **HSTS.** `pressure.SecurityHeaders { hsts_max_age_s: 63_072_000 }` (or
   `e.use(pressure.hsts<State>())`) tells browsers to use only HTTPS for the site from then
   on. Add it only once the site is served over HTTPS.
@@ -638,7 +645,7 @@ were added, every target ran clean: 2 minutes each under `--fuzz` (about 104,000
 - Panic recovery. A Blood trap ends the process by design, so use recoverable failures in
   handlers instead of `v[i]` on untrusted input. `serve_processes` restarts a worker that
   dies this way.
-- Rate limits per WebSocket message, and limits shared across processes.
+- Rate limits shared across processes.
 - Multi-core serving on Windows, which has no `SO_REUSEPORT` load balancing.
 - A streamed body that waits (`c.stream` returning `.Wait`) is asked again every 5 ms,
   and so is a WebSocket whose send buffer is full. Idle WebSockets, SSE streams and

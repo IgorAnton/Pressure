@@ -144,6 +144,43 @@ pub fn Limiter.admit(l: Limiter, client: str, now_ms: u64) -> u64 {
     0
 }
 
+/// A message budget for each WebSocket ([[Options.ws_messages]]): a socket may send `burst`
+/// messages at once, refilled at `per_second`. Pings count too. It is kept per socket, so a
+/// client that opens more sockets gets more budget; [[Engine.rate_limit]] limits the handshakes.
+@derive(Copy, Eq, Show)
+pub struct WsMessageLimit {
+    pub per_second: u64 = 100,
+    pub burst: u64 = 200,
+}
+
+/// A socket's remaining budget, in thousandths of a message, and when it was last refilled.
+@derive(Copy, Eq, Show)
+pub struct WsBucket {
+    pub milli: u64 = 0,
+    pub at_ms: u64 = 0,
+    pub started: bool = false,
+}
+
+/// Spends one message from `b` at `now_ms` under `limit`: `true` when it may go ahead. A new
+/// bucket starts full. With `per_second: 0` every message may.
+pub fn WsBucket.spend(mut b: WsBucket, limit: WsMessageLimit, now_ms: u64) -> bool {
+    if limit.per_second == 0 { return true }
+    let cap: u64 = std.num.max(limit.burst, 1) * 1000
+    if !b.started {
+        b.started = true
+        b.milli = cap
+        b.at_ms = now_ms
+    } else if now_ms > b.at_ms {
+        // Capped, so a long-idle socket can't overflow the refill.
+        let elapsed: u64 = std.num.min(now_ms - b.at_ms, 3_600_000)
+        b.milli = std.num.min(cap, b.milli + elapsed * limit.per_second)
+        b.at_ms = now_ms
+    }
+    if b.milli < 1000 { return false }
+    b.milli -= 1000
+    true
+}
+
 /// The `429` answer for a client that must wait `retry_s` seconds.
 pub fn too_many_requests(retry_s: u64) -> http.Response {
     http.Response.text(429, "429 too many requests").with_added_header("Retry-After", "$retry_s")
