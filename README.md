@@ -36,7 +36,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 Pressure needs Blood 0.0.28 and Clang 16 or newer. In your package:
 
 ```sh
-blood pkg add github:IgorAnton/Pressure@v0.4.0 --path pressure --caps .Clock,.Env,.Fs,.Net,.Process,.Random,.Scheduler,.Stdio
+blood pkg add github:IgorAnton/Pressure@v0.5.0 --path pressure --caps .Clock,.Env,.Fs,.Net,.Process,.Random,.Scheduler,.Stdio
 ```
 
 Blood then asks you to approve what Pressure's own dependencies may touch: it prints the grants
@@ -49,7 +49,7 @@ Package {
     deps: [
         Dep {
             name: "pressure"
-            source: .Git { url: "https://github.com/IgorAnton/Pressure", tag: "v0.4.0", path: "pressure" }
+            source: .Git { url: "https://github.com/IgorAnton/Pressure", tag: "v0.5.0", path: "pressure" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
     ]
@@ -108,7 +108,7 @@ no `SO_REUSEPORT`, so multi-core serving only applies on Linux and macOS.
 | Headers, cookies, client IP | `c.header(..)`, `c.cookie(..)`, `c.client_ip()` |
 | Bind a JSON body or a form | `let v: T = c.bind_json<S, T>()?` / `c.bind_form<S, T>()?` |
 | Run an effect | `c.perform_op(op, input, then)` with a typed `pressure.Op<I, O>` ([Effects](#effects)) |
-| Write a response | `c.json`, `c.text`, `c.html`, `c.data`, `c.redirect`, `c.see_other` |
+| Write a response | `c.json`, `c.text`, `c.html`, `c.render` ([HTML pages](#html-pages)), `c.data`, `c.redirect`, `c.see_other` |
 | Control the chain | `c.next(s)`, `c.abort()`, `c.abort_with_status(401)` |
 | Request-scoped keys | `c.set("k", "v")` / `c.get("k")` |
 | In-memory testing | `pressure.Shard.new(app).call(.Get, "/path")` |
@@ -389,6 +389,36 @@ fn perform(op: str, input: str) -> str fails { pressure.EffectError } {
 
 `pressure.Done` is the answer of an operation with nothing to return. An answer that doesn't
 decode as `O` reaches the handler as `.Err("bad answer from todo.list: ...")`.
+
+## HTML pages
+
+Pages come from Blood's `html` templates, and `c.render(status, page)` sends one:
+
+```blood
+fn layout(title: str, body: html.Html) -> html.Html {
+    html"""
+    <!DOCTYPE html>
+    <html><head><title>$title</title></head>
+    <body>$body</body></html>
+    """
+}
+
+fn hello(mut c: pressure.Ctx<State>, _s: State) {
+    let name: str = c.default_query("name", "world")
+    let items: Vec<html.Html> = [html"<li>$x</li>" for x in ["milk", "eggs"]]
+    c.render(200, layout("Hello", html"<h1 class=\"$name\">Hello, $name!</h1><ul>$items</ul>"))
+}
+```
+
+- **Escaping by context:** `html"..."` escapes each value for where it lands, whether text,
+  attribute, URL, CSS or script. `?name=<script>` shows as text, and a `javascript:` link
+  becomes `about:invalid`.
+- **Composing:** an `html.Html` value (a layout's body, a list of items) goes in as HTML.
+- **Compile-time checks:** templates are plain functions, so a missing value is a compile error,
+  and there are no template files to load or parse at runtime.
+- **Fails closed:** a malformed template, such as an element left open, renders nothing, and
+  `c.render` answers `500` instead of a blank page. To send an empty body on purpose, use
+  `c.html`.
 
 ## Forms
 
